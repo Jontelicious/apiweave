@@ -1,7 +1,8 @@
 # APIWeave
 
-APIWeave is a Python terminal tool that follows links in API responses and displays
-a Pokémon's evolution family as a tree.
+APIWeave is a lightweight Python terminal tool for inspecting API documentation
+and working with API responses. It reads local OpenAPI documents offline and
+demonstrates a live request chain by displaying a Pokémon's evolution family.
 
 ## Assignment and status
 
@@ -10,15 +11,15 @@ Programming for Penetration Testers. It demonstrates automated sequential API
 requests, query parameters, JSON parsing, the reuse of response data, and
 structured functions with `try`/`except` error handling.
 
-The current implementation uses [PokéAPI](https://pokeapi.co/v2) for development.
-The instructor's replacement school API address and documentation are pending.
-This project does not yet retrieve or display the original assignment's flag.
+The coursework demo uses [PokéAPI](https://pokeapi.co/v2). The replacement
+school API address is pending. The school workflow will use that API's Swagger
+documentation. APIWeave does not yet retrieve the assignment's flag.
 
 ## Setup on Linux
 
-You need Git, Python 3.10 or later with `venv` and pip, and an internet connection
-for installation and the first API run. While the GitHub repository is private,
-you also need access to it and must authenticate with GitHub to clone it.
+You need Git and Python 3.10 or later with `venv` and pip. Installing dependencies
+and fetching uncached PokéAPI data require internet access. To clone the private
+repository, you need access and must authenticate with GitHub.
 
 ```bash
 git clone https://github.com/Jontelicious/apiweave.git
@@ -44,13 +45,13 @@ python apiweave.py --help
   `0`. The program follows the **first** species on the requested page.
 - `--export-json FILE`: save the result to a new JSON file after a successful
   run. The usual terminal result still appears.
-- `-h`, `--help`: show the banner, usage, and defaults without contacting PokéAPI.
+- `-h`, `--help`: show the banner, both modes, and defaults without network access.
 
 The program uses a Lavender accent on true-colour terminals. Set `NO_COLOR=1` to
 disable colour manually. Redirected streams are plain text. The banner and
 progress go to stderr during a run; the result goes to stdout. Exit status is `0`
-for success or help, `1` for workflow or export errors, and `2` for invalid
-arguments.
+for success or help, `1` for workflow, export, or document errors, and `2` for
+invalid arguments.
 
 The export contains `species` (the selected species) and `evolution` (a tree
 whose nodes have `name` and `evolves_to` fields). It excludes raw API responses
@@ -60,13 +61,13 @@ are never overwritten. If temporary file cleanup fails after the report is
 saved, APIWeave prints a warning and exits successfully. Without
 `--export-json`, APIWeave saves no report.
 
-### Example output
+### PokéAPI example output
 
-Captured from `python apiweave.py` with an empty local cache:
+Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v0.1.0 / Multistep API automation         | o
+  o | APIWeave v0.2.0 / Multistep API automation         | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -86,6 +87,56 @@ RESULT | Evolution family for bulbasaur
 bulbasaur
 `-- ivysaur
     `-- venusaur
+```
+
+## Offline OpenAPI inspection
+
+Save an OpenAPI document as a local JSON file, then run:
+
+```bash
+python apiweave.py --openapi petstore.json
+```
+
+`--openapi FILE` accepts OpenAPI 3.x JSON documents up to 10 MiB. It cannot be
+combined with the PokéAPI options `--limit`, `--offset`, or `--export-json`.
+
+The overview covers declared servers, operations under `paths`, parameters,
+request bodies, responses, security requirements, and a component index. The
+index shows up to eight names per component group. Shared parameters appear
+once per path; matching inline operation parameters are marked as overrides.
+Large detail groups and overviews over 256 KiB (before terminal encoding)
+are truncated. Details beyond the limits may be skipped, but the count still
+covers all inline operations under `paths`. Characters the terminal cannot
+encode are escaped.
+
+OpenAPI 3.0 documents must include a `paths` object. References appear as labels:
+APIWeave does not expand local or external references, validate full schemas,
+or count callbacks and webhooks as operations. YAML is outside this scope.
+The reader never contacts a server or generates requests. Its output describes
+what the file declares and does not verify live behavior.
+
+Captured excerpt from the published
+[Swagger Petstore JSON](https://petstore3.swagger.io/api/v3/openapi.json),
+saved locally as `petstore.json`. The banner and other operation rows are
+omitted here.
+
+```text
+OFFLINE OPENAPI INSPECTION
+Swagger Petstore - OpenAPI 3.0 | API version 1.0.27 | OpenAPI 3.0.4
+Operations: 19
+Declared server: /api/v3
+
+GET /pet/findByStatus  Finds Pets by status.
+  Parameter: status (query, string, required)
+  Operation security: petstore_auth [write:pets, read:pets]
+  Responses: 200 application/json, application/xml; 400; default
+
+Components:
+  schemas: Order, Category, User, Tag, Pet, ApiResponse
+  requestBodies: Pet, UserArray
+  securitySchemes: petstore_auth (oauth2), api_key (apiKey, header api_key)
+
+Documented behavior only. No requests sent.
 ```
 
 ## How the requests depend on each other

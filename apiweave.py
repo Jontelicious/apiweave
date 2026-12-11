@@ -1,4 +1,4 @@
-"""Run a dependent PokéAPI request chain."""
+"""Inspect API documentation or run a dependent PokéAPI request chain."""
 
 import argparse
 import hashlib
@@ -14,13 +14,15 @@ from urllib.parse import urlsplit
 
 import requests
 
+from openapi_reader import OpenAPIError, inspect_openapi
+
 SPECIES_LIST_URL = "https://pokeapi.co/api/v2/pokemon-species/"
 TIMEOUT = (3.05, 10)
 CACHE_SECONDS = 24 * 60 * 60
 
 BANNER = """\
     .----------------------------------------------------.
-  o | APIWeave v0.1.0 / Multistep API automation         | o
+  o | APIWeave v0.2.0 / Multistep API automation         | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -271,36 +273,76 @@ def run_pokeapi(limit, offset, *, export_json=None):
     return 1
 
 
-def export_path(value):
+def file_path(value):
     if os.path.basename(value) in {"", ".", ".."}:
         raise argparse.ArgumentTypeError("expected a file path ending in a filename")
     return Path(value)
 
 
+def run_openapi(path):
+    try:
+        overview = inspect_openapi(path)
+    except (OSError, OpenAPIError) as error:
+        message = error.strerror if isinstance(error, OSError) else str(error)
+        report("[ERROR]", f"Could not inspect {str(path)!a}: {message}", RED)
+        return 1
+    encoding = sys.stdout.encoding
+    if encoding and encoding.lower() != "utf-8":
+        overview = overview.encode(encoding, "backslashreplace").decode(encoding)
+    print(colour_text("OFFLINE OPENAPI INSPECTION", LAVENDER, sys.stdout))
+    print(overview)
+    return 0
+
+
 def main(argv=None):
     parser = BannerParser(
-        description="Follow PokéAPI links to display one species' evolution family.",
+        description="Inspect a local OpenAPI document or follow a live PokéAPI workflow.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     if hasattr(parser, "color"):
         parser.color = False
-    parser.add_argument("--limit", type=int, default=1, help="Species page size (1-20)")
     parser.add_argument(
-        "--offset", type=int, default=0, help="Start at this zero-based position"
+        "--openapi",
+        type=file_path,
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Inspect a local OpenAPI 3.x JSON document without network access",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="PokéAPI species page size (1-20; default: 1)",
+    )
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="PokéAPI zero-based starting position (default: 0)",
     )
     parser.add_argument(
         "--export-json",
-        type=export_path,
+        type=file_path,
         metavar="FILE",
-        help="Save the result to a new JSON file",
+        default=argparse.SUPPRESS,
+        help="Save the PokéAPI result to a new JSON file",
     )
-    args = parser.parse_args(argv)
-    if not 1 <= args.limit <= 20:
+    args = vars(parser.parse_args(argv))
+    openapi = args.get("openapi")
+    if openapi is not None and {"limit", "offset", "export_json"} & args.keys():
+        parser.error(
+            "--openapi cannot be combined with --limit, --offset, or --export-json"
+        )
+    limit = args.get("limit", 1)
+    offset = args.get("offset", 0)
+    if not 1 <= limit <= 20:
         parser.error("--limit must be between 1 and 20")
-    if args.offset < 0:
+    if offset < 0:
         parser.error("--offset must be 0 or greater")
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
-    return run_pokeapi(args.limit, args.offset, export_json=args.export_json)
+    if openapi is not None:
+        return run_openapi(openapi)
+    return run_pokeapi(limit, offset, export_json=args.get("export_json"))
 
 
 if __name__ == "__main__":
