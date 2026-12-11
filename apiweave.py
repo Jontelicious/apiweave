@@ -9,20 +9,26 @@ import sys
 import tempfile
 import time
 from contextlib import suppress
+from dataclasses import dataclass
+from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
 from openapi_reader import OpenAPIError, inspect_openapi
 
 SPECIES_LIST_URL = "https://pokeapi.co/api/v2/pokemon-species/"
 TIMEOUT = (3.05, 10)
 CACHE_SECONDS = 24 * 60 * 60
+MEDIA_TYPE = re.compile(
+    r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
+)
 
 BANNER = """\
     .----------------------------------------------------.
-  o | APIWeave v0.2.0 / Multistep API automation         | o
+  o | APIWeave v0.3.0 / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -39,6 +45,17 @@ RED = "f38ba8"
 
 class ResponseError(ValueError):
     """The API response could not be used by the workflow."""
+
+
+@dataclass(frozen=True)
+class ResponseMetadata:
+    source: str
+    method: str | None = None
+    status: int | None = None
+    reason: str = ""
+    media_type: str | None = None
+    duration_ms: float | None = None
+    decoded_bytes: int | None = None
 
 
 def colour_text(text, colour, stream):
@@ -61,6 +78,36 @@ class BannerParser(argparse.ArgumentParser):
 def report(label, message, colour=BLUE):
     label = colour_text(label, colour, sys.stderr)
     print(f"{label} {message}", file=sys.stderr)
+
+
+def response_metadata(response, duration_ms):
+    reason = ""
+    with suppress(ValueError):
+        reason = HTTPStatus(response.status_code).phrase
+    media_type = response.headers.get("Content-Type", "").partition(";")[0]
+    media_type = media_type.strip(" \t").lower()
+    return ResponseMetadata(
+        source="HTTP",
+        method=response.request.method,
+        status=response.status_code,
+        reason=reason,
+        media_type=media_type if MEDIA_TYPE.fullmatch(media_type) else None,
+        duration_ms=duration_ms,
+        decoded_bytes=len(response.content),
+    )
+
+
+def report_inspection(metadata):
+    if metadata.source == "cache":
+        report("[INSPECT]", "cache | no HTTP request sent")
+        return
+    status = f"{metadata.status} {metadata.reason}".rstrip()
+    media_type = metadata.media_type or "content type unavailable"
+    report(
+        "[INSPECT]",
+        f"{metadata.source} | {metadata.method} | {status} | {media_type} | "
+        f"{metadata.duration_ms:.1f} ms | {metadata.decoded_bytes} B decoded",
+    )
 
 
 def field(data, key, expected_type):
@@ -136,7 +183,7 @@ def evolution_family(data, selected_name):
     return tree
 
 
-def get_json(url, parse, *, params=None):
+def get_json(url, parse, *, params=None, on_response=None):
     """Read a fresh cached response or fetch and validate JSON before saving it."""
     request_url = requests.Request("GET", url, params=params).prepare().url
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
@@ -146,11 +193,16 @@ def get_json(url, parse, *, params=None):
     cache_key = hashlib.sha256(request_url.encode()).hexdigest()
     cache_file = cache_dir / f"{cache_key}.json"
 
+    cached = None
     try:
         if time.time() - cache_file.stat().st_mtime < CACHE_SECONDS:
-            return parse(json.loads(cache_file.read_bytes())), True
+            cached = (parse(json.loads(cache_file.read_bytes())), True)
     except (OSError, ValueError, RecursionError):
         pass
+    if cached is not None:
+        if on_response is not None:
+            on_response(ResponseMetadata(source="cache"))
+        return cached
 
     with requests.Session() as session:
         settings = session.merge_environment_settings(
@@ -158,9 +210,24 @@ def get_json(url, parse, *, params=None):
         )
         # Keep proxy and CA settings without allowing implicit .netrc lookups.
         session.trust_env = False
-        response = session.get(
-            request_url, timeout=TIMEOUT, allow_redirects=False, **settings
-        )
+        start = time.perf_counter()
+        try:
+            response = session.get(
+                request_url, timeout=TIMEOUT, allow_redirects=False, **settings
+            )
+        except requests.exceptions.RequestException:
+            raise
+        except OSError as error:
+            if not str(error).startswith(
+                "Could not find a suitable TLS CA certificate bundle"
+            ):
+                raise
+            raise ResponseError(
+                "TLS CA bundle is missing or invalid. Check the CA bundle configuration."
+            ) from None
+        duration_ms = (time.perf_counter() - start) * 1000
+    if on_response is not None:
+        on_response(response_metadata(response, duration_ms))
     response.raise_for_status()
     if 300 <= response.status_code < 400:
         raise ResponseError(f"Unexpected HTTP status {response.status_code}.")
@@ -210,13 +277,17 @@ def save_result(path, species, tree):
             )
 
 
-def run_pokeapi(limit, offset, *, export_json=None):
+def run_pokeapi(limit, offset, *, export_json=None, inspect_responses=False):
+    on_response = report_inspection if inspect_responses else None
     report("[INFO]", f"PokéAPI species evolution | limit={limit} offset={offset}")
     stage = "1/3"
     try:
         report(f"[{stage}]", "Loading species list...")
         selected, cached = get_json(
-            SPECIES_LIST_URL, select_species, params={"limit": limit, "offset": offset}
+            SPECIES_LIST_URL,
+            select_species,
+            params={"limit": limit, "offset": offset},
+            on_response=on_response,
         )
         if selected is None:
             raise ResponseError("No species found. Try a smaller --offset.")
@@ -226,18 +297,29 @@ def run_pokeapi(limit, offset, *, export_json=None):
         stage = "2/3"
         report(f"[{stage}]", "Loading species details...")
         chain_url, cached = get_json(
-            species_url, lambda data: species_details(data, name)
+            species_url,
+            lambda data: species_details(data, name),
+            on_response=on_response,
         )
         report_success(f"Found evolution-chain URL for {name}", cached)
 
         stage = "3/3"
         report(f"[{stage}]", "Loading evolution chain...")
-        tree, cached = get_json(chain_url, lambda data: evolution_family(data, name))
+        tree, cached = get_json(
+            chain_url,
+            lambda data: evolution_family(data, name),
+            on_response=on_response,
+        )
         report_success("Parsed evolution tree", cached)
     except requests.exceptions.Timeout:
         message = "PokéAPI request timed out. Try again later."
-    except requests.exceptions.ConnectionError:
-        message = "Could not connect to PokéAPI or finish reading the response."
+    except requests.exceptions.SSLError:
+        message = "PokéAPI TLS connection failed."
+    except requests.exceptions.ConnectionError as error:
+        if isinstance(error.__context__, ReadTimeoutError):
+            message = "PokéAPI response body timed out."
+        else:
+            message = "Could not connect to PokéAPI or finish reading the response."
     except requests.exceptions.HTTPError as error:
         status = error.response.status_code
         message = f"PokéAPI returned HTTP {status}."
@@ -245,6 +327,10 @@ def run_pokeapi(limit, offset, *, export_json=None):
             message += " Check the service status or try a smaller --offset."
     except requests.exceptions.JSONDecodeError:
         message = "PokéAPI returned invalid JSON."
+    except requests.exceptions.ChunkedEncodingError:
+        message = "PokéAPI response body was incomplete or malformed."
+    except requests.exceptions.ContentDecodingError:
+        message = "Could not decode the PokéAPI response body."
     except requests.exceptions.RequestException:
         message = "PokéAPI request failed."
     except ValueError as error:
@@ -327,11 +413,20 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Save the PokéAPI result to a new JSON file",
     )
+    parser.add_argument(
+        "--inspect",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Show metadata for each PokéAPI response or cache hit",
+    )
     args = vars(parser.parse_args(argv))
     openapi = args.get("openapi")
-    if openapi is not None and {"limit", "offset", "export_json"} & args.keys():
+    if (
+        openapi is not None
+        and {"limit", "offset", "export_json", "inspect"} & args.keys()
+    ):
         parser.error(
-            "--openapi cannot be combined with --limit, --offset, or --export-json"
+            "--openapi cannot be combined with --limit, --offset, --export-json, or --inspect"
         )
     limit = args.get("limit", 1)
     offset = args.get("offset", 0)
@@ -342,7 +437,12 @@ def main(argv=None):
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
     if openapi is not None:
         return run_openapi(openapi)
-    return run_pokeapi(limit, offset, export_json=args.get("export_json"))
+    return run_pokeapi(
+        limit,
+        offset,
+        export_json=args.get("export_json"),
+        inspect_responses=args.get("inspect", False),
+    )
 
 
 if __name__ == "__main__":

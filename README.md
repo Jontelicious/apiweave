@@ -36,6 +36,7 @@ In a new shell, run `source .venv/bin/activate` again from the repository direct
 ```bash
 python apiweave.py
 python apiweave.py --limit 2 --offset 3
+python apiweave.py --inspect
 python apiweave.py --export-json result.json
 python apiweave.py --help
 ```
@@ -43,6 +44,7 @@ python apiweave.py --help
 - `--limit N`: request a page of 1–20 species. Defaults to `1`.
 - `--offset N`: start at this zero-based position in the species list. Defaults to
   `0`. The program follows the **first** species on the requested page.
+- `--inspect`: show response metadata for each PokéAPI stage.
 - `--export-json FILE`: save the result to a new JSON file after a successful
   run. The usual terminal result still appears.
 - `-h`, `--help`: show the banner, both modes, and defaults without network access.
@@ -67,7 +69,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v0.2.0 / Multistep API automation         | o
+  o | APIWeave v0.3.0 / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -89,6 +91,42 @@ bulbasaur
     `-- venusaur
 ```
 
+### HTTP response inspection
+
+Run `python apiweave.py --inspect` to show the source, HTTP method, status,
+standard reason phrase, media type, duration, and decoded body size for each
+completed PokéAPI request. Inspection sends no additional requests. It writes
+to stderr and can be combined with `--limit`, `--offset`, and `--export-json`.
+
+Duration is wall-clock time measured with a monotonic timer around the Requests
+call. It includes connection setup when needed, response headers, downloading,
+and decompression. It excludes JSON parsing, cache writes, and display.
+Decoded body size counts the bytes after HTTP content decoding (for example,
+gzip decompression), before JSON parsing. It is not the network transfer size
+or the `Content-Length` header.
+
+The status phrase comes from the standard HTTP status table. Media types appear
+without parameters; missing or invalid values are marked unavailable. Request
+URLs, raw headers, and body contents are excluded. HTTP error responses that
+complete still show metadata before the error. A TLS failure, connection failure,
+or timeout can prevent a complete response from being available.
+
+Captured excerpt from a cold inspection and a cached repeat:
+
+```text
+[1/3] Loading species list...
+[INSPECT] HTTP | GET | 200 OK | application/json | 229.1 ms | 185 B decoded
+[ OK ] Selected bulbasaur (HTTP)
+```
+
+```text
+[1/3] Loading species list...
+[INSPECT] cache | no HTTP request sent
+[ OK ] Selected bulbasaur (cache)
+```
+
+Cache hits never report an HTTP status, duration, or decoded HTTP body size.
+
 ## Offline OpenAPI inspection
 
 Save an OpenAPI document as a local JSON file, then run:
@@ -98,7 +136,8 @@ python apiweave.py --openapi petstore.json
 ```
 
 `--openapi FILE` accepts OpenAPI 3.x JSON documents up to 10 MiB. It cannot be
-combined with the PokéAPI options `--limit`, `--offset`, or `--export-json`.
+combined with the PokéAPI options `--limit`, `--offset`, `--export-json`, or
+`--inspect`.
 
 The overview covers declared servers, operations under `paths`, parameters,
 request bodies, responses, security requirements, and a component index. The
@@ -165,7 +204,12 @@ response fails validation, APIWeave fetches a fresh copy.
 - **`No module named 'requests'`:** Activate `.venv`, then rerun
   `python -m pip install -r requirements.txt`.
 - **No species found:** Try a smaller `--offset`, such as `0`.
-- **Timeout, connection error, incomplete response, or HTTP error:** Check the
-  failed stage, verify your connection, and try again when PokéAPI is reachable.
+- **TLS configuration error:** Check the CA bundle path configured through
+  `REQUESTS_CA_BUNDLE` or `CURL_CA_BUNDLE`. Certificate verification stays enabled.
+- **Timeout, TLS connection error, connection error, or HTTP error:** Check the
+  failed stage and verify your connection. Use `--inspect` for metadata on
+  completed responses.
+- **Incomplete or undecodable response body:** The response failed while it
+  was being read or decoded, before JSON parsing.
 - **Cache warning:** Check that your cache directory is writable. APIWeave still
   displays the result if it can fetch the data.
