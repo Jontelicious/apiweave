@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 from contextlib import closing, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from http import HTTPStatus
 from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from io import BufferedReader, StringIO
@@ -64,7 +64,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION} / API interaction toolkit          | o
@@ -352,23 +352,37 @@ def report_success(message, cached):
     report("[ OK ]", f"{message} ({source})", GREEN)
 
 
-def save_result(path, species, tree):
+def publish_new_file(path, text, *, mode=0o666):
     directory = tempfile.TemporaryDirectory(dir=path.parent, prefix=".apiweave-")
     try:
         temporary = Path(directory.name) / "result.json"
-        result = {"species": species, "evolution": tree}
-        temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        with open(
+            temporary,
+            "x",
+            encoding="utf-8",
+            newline="\n",
+            opener=lambda filename, flags: os.open(filename, flags, mode),
+        ) as file:
+            file.write(text)
         # Publish only the complete file, without replacing an existing path.
         path.hardlink_to(temporary)
     finally:
         try:
             directory.cleanup()
         except OSError as error:
+            reason = "cleanup failed"
+            if error.errno is not None:
+                reason = os.strerror(error.errno)
             report(
                 "[WARN]",
-                f"Could not clean up temporary files in {directory.name!r}: {error.strerror}",
+                f"Could not clean up temporary files in {directory.name!a}: {reason}",
                 YELLOW,
             )
+
+
+def save_result(path, species, tree):
+    result = {"species": species, "evolution": tree}
+    publish_new_file(path, json.dumps(result, indent=2) + "\n")
 
 
 def run_pokeapi(limit, offset, *, export_json=None, inspect_responses=False):
@@ -530,6 +544,17 @@ def reject_json_constant(value):
     raise ValueError(f"Non-standard JSON numeric constant: {value}.")
 
 
+def format_bounded_json(data):
+    encoder = json.JSONEncoder(indent=2, ensure_ascii=True, allow_nan=False)
+    with StringIO() as output:
+        for part in encoder.iterencode(data):
+            # ASCII output makes the character count equal the UTF-8 byte count.
+            if output.tell() + len(part) + 1 > REQUEST_MAX_JSON_BYTES:
+                return None
+            output.write(part)
+        return output.getvalue()
+
+
 def format_request_json(body, operation):
     try:
         data = json.loads(body.decode("utf-8"), parse_constant=reject_json_constant)
@@ -537,17 +562,55 @@ def format_request_json(body, operation):
             data, dict
         ):
             data.pop("headers", None)
-        encoder = json.JSONEncoder(indent=2, ensure_ascii=True, allow_nan=False)
-        with StringIO() as output:
-            for part in encoder.iterencode(data):
-                if output.tell() + len(part) + 1 > REQUEST_MAX_JSON_BYTES:
-                    break
-                output.write(part)
-            else:
-                return output.getvalue()
+        output = format_bounded_json(data)
     except (ValueError, RecursionError):
         raise ResponseError("Response contained invalid or unsupported JSON.") from None
-    raise ResponseError("Formatted JSON exceeds the 512 KiB limit.")
+    if output is None:
+        raise ResponseError("Formatted JSON exceeds the 512 KiB limit.")
+    return data, output
+
+
+def snapshot_destination_error(path):
+    try:
+        if not path.parent.is_dir():
+            return "The parent directory must exist."
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return "Could not check the destination."
+    return "The destination already exists."
+
+
+def save_response_snapshot(path, operation, metadata, data):
+    snapshot = {
+        "schema": "apiweave-response-v1",
+        "apiweave_version": VERSION,
+        "operation": operation,
+        "metadata": asdict(metadata),
+        "response": data,
+    }
+    try:
+        output = format_bounded_json(snapshot)
+        if output is None:
+            raise ResponseError("Snapshot exceeds the 512 KiB limit.")
+        publish_new_file(path, output + "\n", mode=0o600)
+    except ResponseError as error:
+        message = str(error)
+    except FileExistsError:
+        message = "The destination already exists."
+    except OSError:
+        message = "Check directory permissions and filesystem hard-link support."
+    except (ValueError, RecursionError):
+        message = "Could not serialize the snapshot."
+    else:
+        report("[ OK ]", f"Saved response snapshot to {str(path)!a}", GREEN)
+        return 0
+
+    report(
+        "[ERROR]", f"Could not save response snapshot to {str(path)!a}: {message}", RED
+    )
+    return 1
 
 
 def credential_like_name(name):
@@ -638,7 +701,19 @@ def encode_echo_params(params):
     return query, [key for key, _ in pairs]
 
 
-def run_request(operation, *, query=None, param_names=(), request_body=None):
+def run_request(
+    operation, *, query=None, param_names=(), request_body=None, save_response=None
+):
+    if save_response is not None:
+        message = snapshot_destination_error(save_response)
+        if message is not None:
+            report(
+                "[ERROR]",
+                f"Could not save response snapshot to {str(save_response)!a}: {message}",
+                RED,
+            )
+            return 1
+
     method, url = REQUEST_OPERATIONS[operation]
     target = urlsplit(url)
     if query is None:
@@ -674,16 +749,15 @@ def run_request(operation, *, query=None, param_names=(), request_body=None):
                 try:
                     body = read_request_body(response)
                 finally:
-                    report_inspection(
-                        response_metadata(
-                            method,
-                            response.status,
-                            response.getheader("Content-Type", ""),
-                            (time.perf_counter() - start) * 1000,
-                            len(body) if body is not None else None,
-                        )
+                    metadata = response_metadata(
+                        method,
+                        response.status,
+                        response.getheader("Content-Type", ""),
+                        (time.perf_counter() - start) * 1000,
+                        len(body) if body is not None else None,
                     )
-        output = format_request_json(body, operation)
+                    report_inspection(metadata)
+        data, output = format_request_json(body, operation)
     except ResponseError as error:
         message = str(error)
     except TimeoutError:
@@ -694,6 +768,8 @@ def run_request(operation, *, query=None, param_names=(), request_body=None):
         message = "HTTPS transport failed while connecting or reading the response."
     else:
         print(output)
+        if save_response is not None:
+            return save_response_snapshot(save_response, operation, metadata, data)
         return 0
 
     report("[ERROR]", message, RED)
@@ -738,6 +814,14 @@ def main(argv=None):
         help="Send one JSON object with --request postman-echo-post (required for POST)",
     )
     parser.add_argument(
+        "--save-response",
+        action="append",
+        type=file_path,
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Save a response snapshot to a new JSON file (requires --request)",
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=argparse.SUPPRESS,
@@ -768,6 +852,11 @@ def main(argv=None):
     if request is not None and len(request) != 1:
         parser.usage_error("--request may be specified only once")
     operation = request[0] if request is not None else None
+    snapshots = args.get("save_response", ())
+    if len(snapshots) > 1:
+        parser.usage_error("--save-response may be specified only once")
+    if snapshots and operation is None:
+        parser.usage_error("--save-response requires --request")
     pokeapi_options = {"limit", "offset", "export_json", "inspect"}
     if (openapi is not None or request is not None) and pokeapi_options & args.keys():
         mode = "--request" if request is not None else "--openapi"
@@ -809,7 +898,11 @@ def main(argv=None):
         return run_openapi(openapi)
     if operation is not None:
         return run_request(
-            operation, query=query, param_names=param_names, request_body=request_body
+            operation,
+            query=query,
+            param_names=param_names,
+            request_body=request_body,
+            save_response=snapshots[0] if snapshots else None,
         )
     return run_pokeapi(
         limit,

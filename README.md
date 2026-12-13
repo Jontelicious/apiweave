@@ -1,4 +1,4 @@
-# APIWeave v0.6.0
+# APIWeave v0.7.0
 
 APIWeave is a lightweight Python terminal tool for inspecting API documentation
 and working with API responses. It reads local OpenAPI documents offline,
@@ -56,6 +56,8 @@ python apiweave.py --help
   for more parameters.
 - `--json OBJECT`: supply one JSON object. Required for `--request postman-echo-post`
   and rejected in other modes. It cannot be combined with `--param`.
+- `--save-response FILE`: save a response snapshot to a new file. Use once with
+  `--request` only.
 - `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network access.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
 
@@ -82,7 +84,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v0.6.0 / API interaction toolkit          | o
+  o | APIWeave v0.7.0 / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -187,9 +189,9 @@ parsing and serialization. Non-finite values and overflow to infinity are
 rejected. APIWeave is not intended for precision-sensitive numeric data.
 
 Stderr reports the submitted body size without printing keys or values.
-APIWeave does not cache or save the body. Postman Echo receives and reflects
-submitted data, and CLI arguments may be visible through shell history and
-process inspection. Use only synthetic, non-sensitive data.
+APIWeave does not cache or save the submitted body separately. Postman Echo
+receives and reflects submitted data, and CLI arguments may be visible through
+shell history and process inspection. Use only synthetic, non-sensitive data.
 
 Success writes two-space-indented JSON to stdout. Response text is escaped for
 safe terminal display. Stderr shows the fixed request identity and automatic
@@ -201,7 +203,7 @@ A failure before response headers arrive has no HTTP metadata.
 Only the documented operations are available. The mode accepts no custom URLs,
 methods, headers, credentials, or file-based request bodies. It does not follow
 redirects, retry requests, discover endpoints, traverse links, write to the
-PokéAPI cache, or export files.
+PokéAPI cache, or save snapshots automatically.
 
 Manual mode requires direct HTTPS and does not use environment proxies or
 `.netrc`. TLS certificate and hostname verification stay enabled. The CA bundle
@@ -218,6 +220,40 @@ stderr and leave stdout empty. HTTP error and redirect bodies are skipped.
 Chunked responses require a final CRLF blank line, with or without trailers.
 Python's `http.client` decodes the chunks but does not check that the two-byte
 separator after each chunk's data is CRLF.
+
+### Response snapshots
+
+```bash
+python apiweave.py --request postman-echo --param "topic=API testing" --save-response echo-get.json
+python apiweave.py --request postman-echo-post --json '{"topic":"API testing"}' --save-response echo-post.json
+```
+
+`--save-response` works with all three demo operations. A snapshot is a
+processed JSON record, not a raw HTTP capture or a PokéAPI evolution export.
+It contains `schema` (`apiweave-response-v1`), `apiweave_version`,
+`operation`, `metadata`, and `response`. The `response` value matches the JSON
+on stdout, including removal of top-level Echo headers.
+
+`metadata` records the source (`HTTP`), method, status, standard reason phrase,
+media type, duration in milliseconds, and decoded byte count. The byte count
+measures the body before parsing and filtering. An unavailable media type is
+`null`, and an unknown status phrase is empty. The snapshot adds no separate
+request body, headers, parameters, or effective URL. Echoed queries, URLs,
+and JSON can still appear in `response` and will be persisted. Credential-name
+filtering does not guarantee confidentiality. Use only synthetic data.
+
+Choose a new filename in an existing directory on a filesystem that supports
+hard links. APIWeave checks the destination before sending the request, then
+publishes the fully written file without replacing existing paths, including
+symbolic links. The temporary directory is private, and the snapshot has mode
+`0600` or stricter. The complete UTF-8 snapshot, including metadata and the
+final newline, must fit in 512 KiB. It is never truncated.
+
+If publication fails after a valid response, stdout still contains that JSON.
+The error goes to stderr and the command exits `1`. A preflight failure also
+exits `1`, before a request is sent. Temporary files are cleaned up on
+success or failure. A cleanup error warns that artifacts may remain; a
+snapshot already saved still counts as a success.
 
 ## Offline OpenAPI inspection
 

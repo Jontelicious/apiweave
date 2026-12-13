@@ -6,6 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from http.client import HTTPSConnection
 from io import BytesIO, StringIO
 from pathlib import Path
+from stat import S_IMODE
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
@@ -128,13 +129,14 @@ class RequestModeTests(unittest.TestCase):
         status, stdout, stderr = run_cli("--help")
         self.assertEqual((status, stderr), (0, ""))
         for text in (
-            "v0.6.0",
+            "v0.7.0",
             "jsonplaceholder-post",
             "postman-echo",
             "postman-echo-post",
             "--openapi",
             "--param KEY=VALUE",
             "--json OBJECT",
+            "--save-response FILE",
         ):
             self.assertIn(text, stdout)
 
@@ -407,6 +409,207 @@ class RequestModeTests(unittest.TestCase):
             tls.assert_not_called()
         self.https.assert_not_called()
 
+    def test_snapshot_matches_stdout_and_metadata_for_each_operation(self):
+        for operation, method, options, response in (
+            ("jsonplaceholder-post", "GET", (), {"id": 1}),
+            (
+                "postman-echo",
+                "GET",
+                ("--param", "topic=fixture"),
+                {"args": {"topic": "fixture"}, "url": "https://postman-echo.com/get"},
+            ),
+            (
+                "postman-echo-post",
+                "POST",
+                ("--json", '{"topic":"café"}'),
+                {"json": {"topic": "café"}},
+            ),
+        ):
+            with self.subTest(operation=operation), TemporaryDirectory() as directory:
+                self.https.reset_mock()
+                path = Path(directory) / "snapshot-\n\x1b.json"
+                echoed = dict(response)
+                if operation != "jsonplaceholder-post":
+                    echoed["headers"] = {"authorization": "fixture-token"}
+                body = json.dumps(echoed).encode("ascii")
+                self.connection.getresponse.return_value = http_response(
+                    body, headers=("Content-Type: Application/JSON; charset=utf-8",)
+                )
+                with patch("apiweave.time.perf_counter", side_effect=(1.0, 1.25)):
+                    status, stdout, stderr = run_cli(
+                        "--request", operation, *options, "--save-response", str(path)
+                    )
+
+                self.assertEqual(
+                    (status, stdout), (0, json.dumps(response, indent=2) + "\n")
+                )
+                snapshot = path.read_bytes()
+                self.assertEqual(
+                    json.loads(snapshot),
+                    {
+                        "schema": "apiweave-response-v1",
+                        "apiweave_version": "0.7.0",
+                        "operation": operation,
+                        "metadata": {
+                            "source": "HTTP",
+                            "method": method,
+                            "status": 200,
+                            "reason": "OK",
+                            "media_type": "application/json",
+                            "duration_ms": 250.0,
+                            "decoded_bytes": len(body),
+                        },
+                        "response": json.loads(stdout),
+                    },
+                )
+                self.assertTrue(snapshot.endswith(b"\n"))
+                self.assertEqual(S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+                self.https.assert_called_once()
+                self.assertIn(f"| 250.0 ms | {len(body)} B decoded", stderr)
+                self.assertIn(f"Saved response snapshot to {str(path)!a}", stderr)
+                self.assertNotIn("\x1b", stderr)
+
+    def test_snapshot_cli_errors_precede_tls(self):
+        save = ("--save-response", "snapshot.json")
+        request = ("--request", "postman-echo")
+        with patch("apiweave.request_tls_context") as tls:
+            for args in (
+                save,
+                ("--openapi", "spec.json") + save,
+                ("--export-json", "evolution.json") + save,
+                request + save + save,
+                request + save + ("--export-json", "evolution.json"),
+                request + ("--save-response", "directory/"),
+            ):
+                with self.subTest(args=args):
+                    status, stdout, stderr = run_cli(*args)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("error:", stderr)
+            tls.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_snapshot_preflight_rejects_existing_paths_and_bad_parents(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch("apiweave.request_tls_context") as tls,
+        ):
+            parent = Path(directory)
+            existing = parent / "existing\n\x1b.json"
+            existing.write_text("untouched", encoding="utf-8")
+            symlink = parent / "link.json"
+            symlink.symlink_to(existing)
+            missing = parent / "missing"
+            dangling = parent / "dangling.json"
+            dangling.symlink_to(missing)
+            for path, message in (
+                (existing, "The destination already exists."),
+                (parent, "The destination already exists."),
+                (symlink, "The destination already exists."),
+                (dangling, "The destination already exists."),
+                (missing / "snapshot.json", "The parent directory must exist."),
+                (existing / "snapshot.json", "The parent directory must exist."),
+            ):
+                with self.subTest(path=path):
+                    status, stdout, stderr = run_cli(
+                        "--request",
+                        "postman-echo-post",
+                        "--json",
+                        "{}",
+                        "--save-response",
+                        str(path),
+                    )
+                    self.assertEqual((status, stdout), (1, ""))
+                    self.assertIn(f"to {str(path)!a}: {message}", stderr)
+                    self.assertNotIn("\x1b", stderr)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "untouched")
+            self.assertEqual(symlink.readlink(), existing)
+            self.assertEqual(dangling.readlink(), missing)
+            self.assertFalse(missing.exists())
+            tls.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_snapshot_link_failure_preserves_stdout_and_cleans_up(self):
+        hardlink_to = Path.hardlink_to
+
+        def link_after_collision(destination, temporary):
+            destination.symlink_to("missing.json")
+            hardlink_to(destination, temporary)
+
+        for link, message in (
+            (link_after_collision, "The destination already exists."),
+            (OSError("fixture-private-detail"), "filesystem hard-link support"),
+        ):
+            with self.subTest(message=message), TemporaryDirectory() as directory:
+                path = Path(directory) / "snapshot.json"
+                self.connection.getresponse.return_value = http_response(b'{"id":1}')
+                with patch.object(Path, "hardlink_to", autospec=True, side_effect=link):
+                    status, stdout, stderr = run_cli(
+                        "--request",
+                        "jsonplaceholder-post",
+                        "--save-response",
+                        str(path),
+                    )
+
+                self.assertEqual((status, stdout), (1, '{\n  "id": 1\n}\n'))
+                self.assertIn(message, stderr)
+                self.assertNotIn("fixture-private-detail", stderr)
+                if link is link_after_collision:
+                    self.assertEqual(path.readlink(), Path("missing.json"))
+                    self.assertEqual(list(path.parent.iterdir()), [path])
+                else:
+                    self.assertEqual(list(path.parent.iterdir()), [])
+
+    def test_snapshot_limit_includes_metadata_and_formatting(self):
+        body = b"[" * 120 + b"0," * 2030 + b"0" + b"]" * 120
+        self.connection.getresponse.return_value = http_response(body)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshot.json"
+            status, stdout, stderr = run_cli(
+                "--request", "postman-echo", "--save-response", str(path)
+            )
+            self.assertEqual(list(path.parent.iterdir()), [])
+
+        self.assertEqual(status, 1)
+        self.assertIn("Snapshot exceeds the 512 KiB limit.", stderr)
+        self.assertEqual(json.loads(stdout), json.loads(body))
+        self.assertLessEqual(len(stdout.encode()), 512 * 1024)
+
+    def test_snapshot_is_not_written_automatically_or_after_invalid_response(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch("apiweave.publish_new_file") as publish,
+        ):
+            path = Path(directory) / "snapshot.json"
+            response = self.request(http_response(b"{}"), "postman-echo")
+            self.assertEqual(response[:2], (0, "{}\n"))
+            self.connection.getresponse.return_value = http_response(b"invalid JSON")
+            result = run_cli("--request", "postman-echo", "--save-response", str(path))
+            self.assert_failure(
+                result, "Response contained invalid or unsupported JSON."
+            )
+            publish.assert_not_called()
+            self.assertEqual(list(path.parent.iterdir()), [])
+
+    def test_snapshot_cleanup_warning_preserves_success(self):
+        cleanup = TemporaryDirectory.cleanup
+
+        def cleanup_with_error(temporary):
+            cleanup(temporary)
+            raise OSError("fixture-private-detail")
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshot.json"
+            self.connection.getresponse.return_value = http_response(b"{}")
+            with patch.object(TemporaryDirectory, "cleanup", cleanup_with_error):
+                status, stdout, stderr = run_cli(
+                    "--request", "postman-echo", "--save-response", str(path)
+                )
+            self.assertEqual((status, stdout), (0, "{}\n"))
+            self.assertIn("[WARN] Could not clean up temporary files", stderr)
+            self.assertNotIn("fixture-private-detail", stderr)
+            self.assertEqual(json.loads(path.read_bytes())["response"], {})
+
     def test_status_errors_skip_bodies(self):
         for code, error in (
             (302, "Request returned HTTP 302. Redirects are not followed."),
@@ -616,6 +819,11 @@ class ExistingModeTests(unittest.TestCase):
                         "species": "bulbasaur",
                         "evolution": {"name": "bulbasaur", "evolves_to": []},
                     },
+                )
+                reference = Path(directory) / "default-permissions.json"
+                reference.write_text("", encoding="utf-8")
+                self.assertEqual(
+                    S_IMODE(output.stat().st_mode), S_IMODE(reference.stat().st_mode)
                 )
 
     def test_offline_openapi_smoke(self):
