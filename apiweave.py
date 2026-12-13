@@ -15,7 +15,8 @@ from http import HTTPStatus
 from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from io import BufferedReader, StringIO
 from pathlib import Path
-from urllib.parse import urlsplit
+from unicodedata import category
+from urllib.parse import urlencode, urlsplit
 
 import requests
 from urllib3.exceptions import ReadTimeoutError
@@ -32,11 +33,36 @@ REQUEST_OPERATIONS = {
 REQUEST_TIMEOUT = 10
 REQUEST_MAX_BODY_BYTES = 64 * 1024
 REQUEST_MAX_JSON_BYTES = 512 * 1024
+REQUEST_MAX_PARAMS = 8
+REQUEST_MAX_QUERY_BYTES = 1024
+CREDENTIAL_PARAM_NAMES = {
+    "accesstoken",
+    "apikey",
+    "auth",
+    "authorization",
+    "bearer",
+    "clientsecret",
+    "cookie",
+    "credential",
+    "credentials",
+    "idtoken",
+    "passwd",
+    "password",
+    "proxyauthorization",
+    "refreshtoken",
+    "secret",
+    "session",
+    "sessionid",
+    "setcookie",
+    "signature",
+    "token",
+    "xapikey",
+}
 MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION} / API interaction toolkit          | o
@@ -110,6 +136,24 @@ class BannerParser(argparse.ArgumentParser):
     def format_help(self):
         banner = colour_text(BANNER, LAVENDER, sys.stdout)
         return f"{banner}\n\n{super().format_help()}"
+
+    def parse_args(self, args=None, namespace=None):
+        try:
+            parsed, extras = self.parse_known_args(args, namespace)
+        except argparse.ArgumentError as error:
+            if error.argument_name:
+                self.usage_error(f"invalid use of {error.argument_name}; see --help")
+            self.usage_error("invalid or ambiguous arguments; see --help")
+        if extras:
+            self.usage_error("unrecognized arguments; check option names and quoting")
+        return parsed
+
+    def error(self, _message):
+        # Older argparse versions can call error() directly despite exit_on_error=False.
+        self.usage_error("invalid or ambiguous arguments; see --help")
+
+    def usage_error(self, message):
+        super().error(message)
 
 
 def report(label, message, colour=BLUE):
@@ -502,11 +546,55 @@ def format_request_json(body, operation):
     raise ResponseError("Formatted JSON exceeds the 512 KiB limit.")
 
 
-def run_request(operation):
+def encode_echo_params(params):
+    if len(params) > REQUEST_MAX_PARAMS:
+        raise ValueError(f"at most {REQUEST_MAX_PARAMS} --param arguments are allowed")
+
+    pairs = []
+    seen = set()
+    for index, param in enumerate(params, start=1):
+        key, equals, value = param.partition("=")
+        if not equals:
+            raise ValueError(f"--param #{index} must be KEY=VALUE")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", key):
+            raise ValueError(
+                f"--param #{index} key must start with an ASCII letter and contain "
+                "at most 32 ASCII letters, digits, underscores, or hyphens"
+            )
+        name = key.lower()
+        if name == "demo":
+            raise ValueError(f"--param #{index} cannot replace the built-in demo key")
+        if name in seen:
+            raise ValueError(f"--param #{index} repeats a parameter name")
+        if name.replace("-", "").replace("_", "") in CREDENTIAL_PARAM_NAMES:
+            raise ValueError(f"--param #{index} uses a credential-like name")
+        if any(category(char) in {"Cc", "Cf", "Cs"} for char in value):
+            raise ValueError(
+                f"--param #{index} value contains a control character "
+                "or invalid Unicode"
+            )
+        seen.add(name)
+        pairs.append((key, value))
+
+    default_query = urlsplit(REQUEST_OPERATIONS["postman-echo"]).query
+    query = f"{default_query}&{urlencode(pairs)}"
+    if len(query) > REQUEST_MAX_QUERY_BYTES:
+        raise ValueError(
+            f"encoded query exceeds the {REQUEST_MAX_QUERY_BYTES}-byte limit"
+        )
+    return query, [key for key, _ in pairs]
+
+
+def run_request(operation, *, query=None, param_names=()):
     url = REQUEST_OPERATIONS[operation]
     target = urlsplit(url)
-    path = f"{target.path}?{target.query}" if target.query else target.path
-    report("[REQUEST]", f"{operation} | GET {url}", LAVENDER)
+    if query is None:
+        query = target.query
+    path = f"{target.path}?{query}" if query else target.path
+    identity = f"{operation} | GET {url}"
+    if param_names:
+        identity += f" | params: {', '.join(param_names)}"
+    report("[REQUEST]", identity, LAVENDER)
     try:
         context = request_tls_context()
     except (OSError, ValueError):
@@ -563,6 +651,7 @@ def main(argv=None):
     parser = BannerParser(
         description="Inspect local OpenAPI, send a demo GET, or follow the PokéAPI chain.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        exit_on_error=False,
     )
     if hasattr(parser, "color"):
         parser.color = False
@@ -580,6 +669,13 @@ def main(argv=None):
         action="append",
         default=argparse.SUPPRESS,
         help="Send one fixed public demo GET and show response metadata",
+    )
+    parser.add_argument(
+        "--param",
+        action="append",
+        metavar="KEY=VALUE",
+        default=argparse.SUPPRESS,
+        help="Add a query parameter to --request postman-echo (repeatable)",
     )
     parser.add_argument(
         "--limit",
@@ -610,24 +706,32 @@ def main(argv=None):
     openapi = args.get("openapi")
     request = args.get("request")
     if request is not None and len(request) != 1:
-        parser.error("--request may be specified only once")
+        parser.usage_error("--request may be specified only once")
     pokeapi_options = {"limit", "offset", "export_json", "inspect"}
     if (openapi is not None or request is not None) and pokeapi_options & args.keys():
         mode = "--request" if request is not None else "--openapi"
-        parser.error(
+        parser.usage_error(
             f"{mode} cannot be combined with --limit, --offset, --export-json, or --inspect"
         )
     limit = args.get("limit", 1)
     offset = args.get("offset", 0)
     if not 1 <= limit <= 20:
-        parser.error("--limit must be between 1 and 20")
+        parser.usage_error("--limit must be between 1 and 20")
     if offset < 0:
-        parser.error("--offset must be 0 or greater")
+        parser.usage_error("--offset must be 0 or greater")
+    query, param_names = None, ()
+    if "param" in args:
+        if request != ["postman-echo"]:
+            parser.usage_error("--param requires --request postman-echo")
+        try:
+            query, param_names = encode_echo_params(args["param"])
+        except ValueError as error:
+            parser.usage_error(str(error))
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
     if openapi is not None:
         return run_openapi(openapi)
     if request is not None:
-        return run_request(request[0])
+        return run_request(request[0], query=query, param_names=param_names)
     return run_pokeapi(
         limit,
         offset,

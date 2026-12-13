@@ -96,7 +96,8 @@ class RequestModeTests(unittest.TestCase):
                 self.assertEqual(status, 0)
                 self.assertEqual(stdout, json.dumps(expected, indent=2) + "\n")
                 self.assertIn(
-                    f"[REQUEST] {operation} | GET https://{host}{path}", stderr
+                    f"[REQUEST] {operation} | GET https://{host}{path}",
+                    stderr.splitlines(),
                 )
                 self.assertRegex(
                     stderr,
@@ -123,7 +124,13 @@ class RequestModeTests(unittest.TestCase):
     def test_help_and_incompatible_arguments_are_offline(self):
         status, stdout, stderr = run_cli("--help")
         self.assertEqual((status, stderr), (0, ""))
-        for text in ("v0.4.0", "jsonplaceholder-post", "postman-echo", "--openapi"):
+        for text in (
+            "v0.5.0",
+            "jsonplaceholder-post",
+            "postman-echo",
+            "--openapi",
+            "--param KEY=VALUE",
+        ):
             self.assertIn(text, stdout)
 
         base = ("--request", "postman-echo")
@@ -142,6 +149,116 @@ class RequestModeTests(unittest.TestCase):
                 status, stdout, stderr = run_cli(*args)
                 self.assertEqual((status, stdout), (2, ""))
                 self.assertIn("error:", stderr)
+        self.https.assert_not_called()
+
+    def test_argparse_errors_do_not_echo_raw_arguments(self):
+        base = ("--request", "postman-echo", "--param", "topic=one")
+        with patch("apiweave.request_tls_context") as tls:
+            for args, message in (
+                (base + ("fixture-tail",), "unrecognized arguments"),
+                (("--fixture-tail",), "unrecognized arguments"),
+                (("--request", "fixture-tail"), "--request"),
+                (("--limit", "fixture-tail"), "--limit"),
+                (("--offset", "fixture-tail"), "--offset"),
+                (("--inspect=fixture-tail",), "--inspect"),
+                (("--help=fixture-tail",), "--help"),
+                (("--o=fixture-tail",), "ambiguous arguments"),
+            ):
+                with self.subTest(args=args):
+                    status, stdout, stderr = run_cli(*args)
+                    self.assertEqual((status, stdout), (2, ""))
+                    diagnostic = stderr.splitlines()[-1]
+                    self.assertIn("error:", diagnostic)
+                    self.assertIn(message, diagnostic)
+                    self.assertNotIn("fixture-tail", stderr)
+            tls.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_echo_params_encode_values_and_log_only_names(self):
+        args = {"demo": "apiweave", "Topic": "café &=+/?#%", "level": ""}
+        body = json.dumps({"args": args, "headers": {"fixture": "hidden"}})
+        self.connection.getresponse.return_value = http_response(body.encode("ascii"))
+
+        status, stdout, stderr = run_cli(
+            "--request",
+            "postman-echo",
+            "--param",
+            "Topic=café &=+/?#%",
+            "--param",
+            "level=",
+        )
+
+        self.assertEqual(
+            (status, stdout), (0, json.dumps({"args": args}, indent=2) + "\n")
+        )
+        self.assertEqual(self.https.call_args.args, ("postman-echo.com",))
+        self.assertEqual(
+            self.connection.request.call_args.args,
+            ("GET", "/get?demo=apiweave&Topic=caf%C3%A9+%26%3D%2B%2F%3F%23%25&level="),
+        )
+        self.assertIn(
+            "[REQUEST] postman-echo | GET https://postman-echo.com/get?demo=apiweave"
+            " | params: Topic, level",
+            stderr.splitlines(),
+        )
+        self.assertIn("[INSPECT] HTTP | GET | 200 OK", stderr)
+        self.assertNotIn("café", stderr)
+        self.assertNotIn("caf%C3%A9", stderr)
+
+    def test_echo_params_accept_both_limits(self):
+        keys = [f"p{i}" for i in range(8)]
+        query = "demo=apiweave&" + "&".join(f"{key}=" for key in keys)
+        value = "x" * (1024 - len(query) - len("%C3%A9"))
+        params = [f"--param={key}=" for key in keys]
+        params[-1] += f"{value}é"
+        self.connection.getresponse.return_value = http_response(b"{}")
+
+        status, stdout, _ = run_cli("--request", "postman-echo", *params)
+
+        self.assertEqual((status, stdout), (0, "{}\n"))
+        self.assertEqual(
+            self.connection.request.call_args.args,
+            ("GET", f"/get?{query}{value}%C3%A9"),
+        )
+
+    def test_invalid_echo_params_are_rejected_before_tls(self):
+        base = ("--request", "postman-echo")
+        with patch("apiweave.request_tls_context") as tls:
+            for mode in (
+                (),
+                ("--openapi", "spec.json"),
+                ("--request", "jsonplaceholder-post"),
+            ):
+                with self.subTest(mode=mode):
+                    status, stdout, stderr = run_cli(
+                        *mode, "--param", "topic=fixture-value"
+                    )
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("--param requires --request postman-echo", stderr)
+                    self.assertNotIn("fixture-value", stderr)
+
+            for params, message in (
+                (("fixture-value",), "must be KEY=VALUE"),
+                (("=fixture-value",), "key must start with an ASCII letter"),
+                (("tópico=fixture-value",), "key must start with an ASCII letter"),
+                ((f"{'x' * 33}=fixture-value",), "at most 32 ASCII"),
+                (("DeMo=fixture-value",), "built-in demo key"),
+                (("Topic=fixture-value", "topic="), "repeats a parameter name"),
+                (("X-Api_Key=fixture-value",), "credential-like name"),
+                (("topic=fixture-value\r\n",), "control character"),
+                (("topic=fixture-value\u202e",), "control character"),
+                (("topic=fixture-value\udcff",), "invalid Unicode"),
+                (tuple(f"p{i}=" for i in range(9)), "at most 8"),
+                (("topic=" + "é" * 171,), "1024-byte limit"),
+            ):
+                with self.subTest(message=message):
+                    status, stdout, stderr = run_cli(
+                        *base, *(f"--param={p}" for p in params)
+                    )
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn(message, stderr)
+                    self.assertNotIn("fixture-value", stderr)
+            tls.assert_not_called()
         self.https.assert_not_called()
 
     def test_status_errors_skip_bodies(self):

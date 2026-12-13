@@ -1,4 +1,4 @@
-# APIWeave v0.4.0
+# APIWeave v0.5.0
 
 APIWeave is a lightweight Python terminal tool for inspecting API documentation
 and working with API responses. It reads local OpenAPI documents offline,
@@ -52,6 +52,8 @@ python apiweave.py --help
 - `--export-json FILE`: save the result to a new JSON file after a successful
   run. The usual terminal result still appears.
 - `--request OPERATION`: send one fixed public demo GET and show response metadata.
+- `--param KEY=VALUE`: add a query parameter to `--request postman-echo`. Repeat
+  for more parameters.
 - `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network access.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
 
@@ -78,7 +80,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v0.4.0 / API interaction toolkit          | o
+  o | APIWeave v0.5.0 / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -143,6 +145,7 @@ Select one operation per invocation:
 ```bash
 python apiweave.py --request jsonplaceholder-post
 python apiweave.py --request postman-echo
+python apiweave.py --request postman-echo --param "topic=API testing" --param "level=beginner"
 ```
 
 - [`jsonplaceholder-post`](https://jsonplaceholder.typicode.com/guide/):
@@ -150,6 +153,19 @@ python apiweave.py --request postman-echo
 - [`postman-echo`](https://learning.postman.com/docs/developer/echo-api/):
   GET `https://postman-echo.com/get?demo=apiweave`. The `headers` object is
   removed from the JSON before display.
+
+Only `postman-echo` accepts `--param`. The built-in `demo=apiweave` stays in the
+query. Each argument splits at the first `=`. Keys start with an ASCII letter
+and contain at most 32 ASCII letters, digits, underscores, or hyphens. Keys
+must be unique ignoring case, and `demo` is reserved. Values may be empty and
+may include spaces, Unicode and URL punctuation. Control characters, Unicode
+format controls and invalid Unicode are rejected. The limits are eight added
+parameters and 1,024 encoded query bytes, including `demo=apiweave`.
+
+For added parameters, stderr shows names only. Credential-like names such as
+`api_key`, `access_token` and `password` are blocked as a precaution. This filter
+cannot prevent disclosure: values are sent to Postman Echo and may appear in
+its JSON response. Use only non-sensitive demonstration values.
 
 Success writes two-space-indented JSON to stdout. Response text is escaped for
 safe terminal display. Stderr shows the fixed request identity and automatic
