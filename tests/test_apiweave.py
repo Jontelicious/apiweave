@@ -3,6 +3,7 @@ import os
 import ssl
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from http.client import HTTPSConnection
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -114,8 +115,10 @@ class RequestModeTests(unittest.TestCase):
                 self.assertEqual(settings["context"].verify_mode, ssl.CERT_REQUIRED)
                 self.connection.request.assert_called_once()
                 self.assertEqual(self.connection.request.call_args.args, ("GET", path))
+                self.assertIsNone(self.connection.request.call_args.kwargs["body"])
                 headers = self.connection.request.call_args.kwargs["headers"]
                 self.assertEqual(headers["Accept-Encoding"], "identity")
+                self.assertNotIn("Content-Type", headers)
                 credential_headers = {"Authorization", "Cookie", "Proxy-Authorization"}
                 self.assertTrue(credential_headers.isdisjoint(headers))
                 self.connection.close.assert_called_once()
@@ -125,11 +128,13 @@ class RequestModeTests(unittest.TestCase):
         status, stdout, stderr = run_cli("--help")
         self.assertEqual((status, stderr), (0, ""))
         for text in (
-            "v0.5.0",
+            "v0.6.0",
             "jsonplaceholder-post",
             "postman-echo",
+            "postman-echo-post",
             "--openapi",
             "--param KEY=VALUE",
+            "--json OBJECT",
         ):
             self.assertIn(text, stdout)
 
@@ -258,6 +263,147 @@ class RequestModeTests(unittest.TestCase):
                     self.assertEqual((status, stdout), (2, ""))
                     self.assertIn(message, stderr)
                     self.assertNotIn("fixture-value", stderr)
+            tls.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_echo_post_sends_utf8_with_content_length(self):
+        data = {"topic": "café", "details": [{"label": "🧪"}, True]}
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        expected_body = '{"topic":"café","details":[{"label":"🧪"},true]}'.encode()
+        response = json.dumps({"json": data, "headers": {"fixture": "hidden"}})
+        wire = BytesIO(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(response)}\r\n\r\n".encode("ascii")
+            + response.encode("ascii")
+        )
+        socket = Mock()
+        socket.makefile.return_value = wire
+
+        def connect(connection):
+            connection.sock = socket
+
+        with (
+            patch("apiweave.HTTPSConnection", HTTPSConnection),
+            patch.object(HTTPSConnection, "connect", connect),
+        ):
+            status, stdout, stderr = run_cli(
+                "--request", "postman-echo-post", "--json", payload
+            )
+
+        request = b"".join(call.args[0] for call in socket.sendall.call_args_list)
+        headers, _, body = request.partition(b"\r\n\r\n")
+        lines = headers.lower().splitlines()
+        self.assertEqual(headers.splitlines()[0], b"POST /post HTTP/1.1")
+        self.assertIn(b"host: postman-echo.com", lines)
+        self.assertIn(b"content-type: application/json", lines)
+        self.assertIn(f"content-length: {len(expected_body)}".encode("ascii"), lines)
+        self.assertNotIn(b"transfer-encoding:", headers.lower())
+        self.assertEqual(body, expected_body)
+        self.assertEqual(
+            (status, stdout), (0, json.dumps({"json": data}, indent=2) + "\n")
+        )
+        self.assertIn(
+            "[REQUEST] postman-echo-post | POST https://postman-echo.com/post"
+            f" | body: {len(expected_body)} B",
+            stderr.splitlines(),
+        )
+        self.assertIn("[INSPECT] HTTP | POST | 200 OK | application/json", stderr)
+        for text in ("topic", "café", "details", "label", "🧪"):
+            self.assertNotIn(text, stderr)
+        self.assertTrue(wire.closed)
+        socket.close.assert_called_once()
+
+    def test_echo_post_argument_errors_are_offline_and_sanitized(self):
+        post = ("--request", "postman-echo-post")
+        body = ("--json", '{"topic":"fixture-value"}')
+        with patch("apiweave.request_tls_context") as tls:
+            for args, message in (
+                (post, "requires exactly one --json"),
+                (post + ("--json",), "invalid use of --json"),
+                (post + body + body, "requires exactly one --json"),
+                (
+                    post + body + ("--param", "topic=fixture-value"),
+                    "cannot be combined",
+                ),
+                (post + body + ("--export-json", "result.json"), "cannot be combined"),
+                (post + body + ("fixture-value",), "unrecognized arguments"),
+                (("--request", "jsonplaceholder-post") + body, "--json requires"),
+                (("--request", "postman-echo") + body, "--json requires"),
+                (("--openapi", "spec.json") + body, "--json requires"),
+                (body, "--json requires"),
+            ):
+                with self.subTest(args=args):
+                    status, stdout, stderr = run_cli(*args)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn(message, stderr.splitlines()[-1])
+                    self.assertNotIn("fixture-value", stderr)
+            tls.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_echo_post_rejects_invalid_json_before_tls(self):
+        with patch("apiweave.request_tls_context") as tls:
+            for payload, message in (
+                ('{"fixture-key":"fixture-value"', "invalid or unsupported JSON"),
+                ('["fixture-value"]', "must contain a JSON object"),
+                (r'{"nested":[{"fixture-key":1,"fixture\u002dkey":2}]}', "duplicate"),
+                (r'{"nested":[{"X-Api_\u004bey":"fixture-value"}]}', "credential-like"),
+                ('{"fixture-key":NaN}', "invalid or unsupported JSON"),
+                ('{"fixture-key":-Infinity}', "invalid or unsupported JSON"),
+                ('{"fixture-key":1e9999}', "invalid or unsupported JSON"),
+                ('{"fixture-key":"\udcff"}', "invalid Unicode"),
+                (r'{"fixture-key":"\udcff"}', "invalid Unicode"),
+            ):
+                with self.subTest(message=message):
+                    status, stdout, stderr = run_cli(
+                        "--request", "postman-echo-post", "--json", payload
+                    )
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn(message, stderr.splitlines()[-1])
+                    for text in (
+                        "fixture-key",
+                        "fixture-value",
+                        "X-Api_",
+                        "Infinity",
+                        "NaN",
+                    ):
+                        self.assertNotIn(text, stderr)
+            for function in ("loads", "dumps"):
+                with (
+                    self.subTest(function=function),
+                    patch(
+                        f"apiweave.json.{function}",
+                        side_effect=RecursionError("fixture-value"),
+                    ),
+                ):
+                    status, stdout, stderr = run_cli(
+                        "--request", "postman-echo-post", "--json", "{}"
+                    )
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("--json is nested too deeply", stderr)
+                    self.assertNotIn("fixture-value", stderr)
+            tls.assert_not_called()
+        self.https.assert_not_called()
+
+    def test_echo_post_checks_both_utf8_byte_limits(self):
+        base = ("--request", "postman-echo-post", "--json")
+        at_limit = '{"x":"' + "é" * 2044 + '"}'
+        self.connection.getresponse.return_value = http_response(b"{}")
+        status, stdout, _ = run_cli(*base, at_limit)
+        self.assertEqual((status, stdout), (0, "{}\n"))
+        body = self.connection.request.call_args.kwargs["body"]
+        self.assertEqual((len(body), body), (4096, at_limit.encode("utf-8")))
+        self.https.reset_mock()
+
+        expands = '{"numbers":[' + ",".join(["1e4"] * 600) + "]}"
+        with patch("apiweave.request_tls_context") as tls:
+            for payload, message in (
+                (at_limit + " ", "--json input exceeds"),
+                (expands, "serialized JSON body exceeds"),
+            ):
+                with self.subTest(message=message):
+                    status, stdout, stderr = run_cli(*base, payload)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn(f"{message} the 4096-byte limit", stderr)
             tls.assert_not_called()
         self.https.assert_not_called()
 

@@ -1,4 +1,4 @@
-"""Inspect API documentation, send a demo GET, or run the PokéAPI chain."""
+"""Inspect API documentation, send a demo GET or JSON POST, or run PokéAPI."""
 
 import argparse
 import hashlib
@@ -27,15 +27,17 @@ SPECIES_LIST_URL = "https://pokeapi.co/api/v2/pokemon-species/"
 TIMEOUT = (3.05, 10)
 CACHE_SECONDS = 24 * 60 * 60
 REQUEST_OPERATIONS = {
-    "jsonplaceholder-post": "https://jsonplaceholder.typicode.com/posts/1",
-    "postman-echo": "https://postman-echo.com/get?demo=apiweave",
+    "jsonplaceholder-post": ("GET", "https://jsonplaceholder.typicode.com/posts/1"),
+    "postman-echo": ("GET", "https://postman-echo.com/get?demo=apiweave"),
+    "postman-echo-post": ("POST", "https://postman-echo.com/post"),
 }
 REQUEST_TIMEOUT = 10
 REQUEST_MAX_BODY_BYTES = 64 * 1024
 REQUEST_MAX_JSON_BYTES = 512 * 1024
+REQUEST_MAX_POST_BYTES = 4096
 REQUEST_MAX_PARAMS = 8
 REQUEST_MAX_QUERY_BYTES = 1024
-CREDENTIAL_PARAM_NAMES = {
+CREDENTIAL_NAMES = {
     "accesstoken",
     "apikey",
     "auth",
@@ -62,7 +64,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION} / API interaction toolkit          | o
@@ -531,7 +533,9 @@ def reject_json_constant(value):
 def format_request_json(body, operation):
     try:
         data = json.loads(body.decode("utf-8"), parse_constant=reject_json_constant)
-        if operation == "postman-echo" and isinstance(data, dict):
+        if operation in {"postman-echo", "postman-echo-post"} and isinstance(
+            data, dict
+        ):
             data.pop("headers", None)
         encoder = json.JSONEncoder(indent=2, ensure_ascii=True, allow_nan=False)
         with StringIO() as output:
@@ -544,6 +548,54 @@ def format_request_json(body, operation):
     except (ValueError, RecursionError):
         raise ResponseError("Response contained invalid or unsupported JSON.") from None
     raise ResponseError("Formatted JSON exceeds the 512 KiB limit.")
+
+
+def credential_like_name(name):
+    return name.lower().replace("-", "").replace("_", "") in CREDENTIAL_NAMES
+
+
+def request_json_object(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise argparse.ArgumentTypeError("--json contains duplicate object keys")
+        if credential_like_name(key):
+            raise argparse.ArgumentTypeError(
+                "--json contains a credential-like object key"
+            )
+        data[key] = value
+    return data
+
+
+def encode_post_json(text):
+    try:
+        if len(text.encode("utf-8")) > REQUEST_MAX_POST_BYTES:
+            raise argparse.ArgumentTypeError(
+                f"--json input exceeds the {REQUEST_MAX_POST_BYTES}-byte limit"
+            )
+        data = json.loads(
+            text,
+            object_pairs_hook=request_json_object,
+            parse_constant=reject_json_constant,
+        )
+        if not isinstance(data, dict):
+            raise argparse.ArgumentTypeError("--json must contain a JSON object")
+        body = json.dumps(
+            data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode("utf-8")
+    except UnicodeError:
+        raise argparse.ArgumentTypeError("--json contains invalid Unicode") from None
+    except RecursionError:
+        raise argparse.ArgumentTypeError("--json is nested too deeply") from None
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "--json contains invalid or unsupported JSON"
+        ) from None
+    if len(body) > REQUEST_MAX_POST_BYTES:
+        raise argparse.ArgumentTypeError(
+            f"serialized JSON body exceeds the {REQUEST_MAX_POST_BYTES}-byte limit"
+        )
+    return body
 
 
 def encode_echo_params(params):
@@ -566,7 +618,7 @@ def encode_echo_params(params):
             raise ValueError(f"--param #{index} cannot replace the built-in demo key")
         if name in seen:
             raise ValueError(f"--param #{index} repeats a parameter name")
-        if name.replace("-", "").replace("_", "") in CREDENTIAL_PARAM_NAMES:
+        if credential_like_name(key):
             raise ValueError(f"--param #{index} uses a credential-like name")
         if any(category(char) in {"Cc", "Cf", "Cs"} for char in value):
             raise ValueError(
@@ -576,7 +628,8 @@ def encode_echo_params(params):
         seen.add(name)
         pairs.append((key, value))
 
-    default_query = urlsplit(REQUEST_OPERATIONS["postman-echo"]).query
+    _, url = REQUEST_OPERATIONS["postman-echo"]
+    default_query = urlsplit(url).query
     query = f"{default_query}&{urlencode(pairs)}"
     if len(query) > REQUEST_MAX_QUERY_BYTES:
         raise ValueError(
@@ -585,15 +638,23 @@ def encode_echo_params(params):
     return query, [key for key, _ in pairs]
 
 
-def run_request(operation, *, query=None, param_names=()):
-    url = REQUEST_OPERATIONS[operation]
+def run_request(operation, *, query=None, param_names=(), request_body=None):
+    method, url = REQUEST_OPERATIONS[operation]
     target = urlsplit(url)
     if query is None:
         query = target.query
     path = f"{target.path}?{query}" if query else target.path
-    identity = f"{operation} | GET {url}"
+    identity = f"{operation} | {method} {url}"
     if param_names:
         identity += f" | params: {', '.join(param_names)}"
+    headers = {
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+        "User-Agent": f"APIWeave/{VERSION}",
+    }
+    if request_body is not None:
+        identity += f" | body: {len(request_body)} B"
+        headers["Content-Type"] = "application/json"
     report("[REQUEST]", identity, LAVENDER)
     try:
         context = request_tls_context()
@@ -607,15 +668,7 @@ def run_request(operation, *, query=None, param_names=()):
             HTTPSConnection(target.hostname, timeout=REQUEST_TIMEOUT, context=context)
         ) as connection:
             connection.response_class = RequestResponse
-            connection.request(
-                "GET",
-                path,
-                headers={
-                    "Accept": "application/json",
-                    "Accept-Encoding": "identity",
-                    "User-Agent": f"APIWeave/{VERSION}",
-                },
-            )
+            connection.request(method, path, body=request_body, headers=headers)
             with connection.getresponse() as response:
                 body = None
                 try:
@@ -623,7 +676,7 @@ def run_request(operation, *, query=None, param_names=()):
                 finally:
                     report_inspection(
                         response_metadata(
-                            "GET",
+                            method,
                             response.status,
                             response.getheader("Content-Type", ""),
                             (time.perf_counter() - start) * 1000,
@@ -649,7 +702,7 @@ def run_request(operation, *, query=None, param_names=()):
 
 def main(argv=None):
     parser = BannerParser(
-        description="Inspect local OpenAPI, send a demo GET, or follow the PokéAPI chain.",
+        description="Inspect local OpenAPI, send a demo request, or follow the PokéAPI chain.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         exit_on_error=False,
     )
@@ -668,7 +721,7 @@ def main(argv=None):
         choices=REQUEST_OPERATIONS,
         action="append",
         default=argparse.SUPPRESS,
-        help="Send one fixed public demo GET and show response metadata",
+        help="Send one fixed public demo GET or POST and show response metadata",
     )
     parser.add_argument(
         "--param",
@@ -676,6 +729,13 @@ def main(argv=None):
         metavar="KEY=VALUE",
         default=argparse.SUPPRESS,
         help="Add a query parameter to --request postman-echo (repeatable)",
+    )
+    parser.add_argument(
+        "--json",
+        action="append",
+        metavar="OBJECT",
+        default=argparse.SUPPRESS,
+        help="Send one JSON object with --request postman-echo-post (required for POST)",
     )
     parser.add_argument(
         "--limit",
@@ -707,6 +767,7 @@ def main(argv=None):
     request = args.get("request")
     if request is not None and len(request) != 1:
         parser.usage_error("--request may be specified only once")
+    operation = request[0] if request is not None else None
     pokeapi_options = {"limit", "offset", "export_json", "inspect"}
     if (openapi is not None or request is not None) and pokeapi_options & args.keys():
         mode = "--request" if request is not None else "--openapi"
@@ -719,9 +780,25 @@ def main(argv=None):
         parser.usage_error("--limit must be between 1 and 20")
     if offset < 0:
         parser.usage_error("--offset must be 0 or greater")
+    request_body = None
+    if operation == "postman-echo-post":
+        if "param" in args:
+            parser.usage_error(
+                "--request postman-echo-post cannot be combined with --param"
+            )
+        if len(args.get("json", ())) != 1:
+            parser.usage_error(
+                "--request postman-echo-post requires exactly one --json argument"
+            )
+        try:
+            request_body = encode_post_json(args["json"][0])
+        except argparse.ArgumentTypeError as error:
+            parser.usage_error(str(error))
+    elif "json" in args:
+        parser.usage_error("--json requires --request postman-echo-post")
     query, param_names = None, ()
     if "param" in args:
-        if request != ["postman-echo"]:
+        if operation != "postman-echo":
             parser.usage_error("--param requires --request postman-echo")
         try:
             query, param_names = encode_echo_params(args["param"])
@@ -730,8 +807,10 @@ def main(argv=None):
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
     if openapi is not None:
         return run_openapi(openapi)
-    if request is not None:
-        return run_request(request[0], query=query, param_names=param_names)
+    if operation is not None:
+        return run_request(
+            operation, query=query, param_names=param_names, request_body=request_body
+        )
     return run_pokeapi(
         limit,
         offset,

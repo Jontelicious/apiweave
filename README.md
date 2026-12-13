@@ -1,4 +1,4 @@
-# APIWeave v0.5.0
+# APIWeave v0.6.0
 
 APIWeave is a lightweight Python terminal tool for inspecting API documentation
 and working with API responses. It reads local OpenAPI documents offline,
@@ -51,9 +51,11 @@ python apiweave.py --help
 - `--inspect`: show response metadata for each PokéAPI stage.
 - `--export-json FILE`: save the result to a new JSON file after a successful
   run. The usual terminal result still appears.
-- `--request OPERATION`: send one fixed public demo GET and show response metadata.
+- `--request OPERATION`: send one fixed public demo GET or POST and show response metadata.
 - `--param KEY=VALUE`: add a query parameter to `--request postman-echo`. Repeat
   for more parameters.
+- `--json OBJECT`: supply one JSON object. Required for `--request postman-echo-post`
+  and rejected in other modes. It cannot be combined with `--param`.
 - `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network access.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
 
@@ -80,7 +82,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v0.5.0 / API interaction toolkit          | o
+  o | APIWeave v0.6.0 / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -146,13 +148,18 @@ Select one operation per invocation:
 python apiweave.py --request jsonplaceholder-post
 python apiweave.py --request postman-echo
 python apiweave.py --request postman-echo --param "topic=API testing" --param "level=beginner"
+python apiweave.py --request postman-echo-post --json '{"topic":"API testing"}'
 ```
 
 - [`jsonplaceholder-post`](https://jsonplaceholder.typicode.com/guide/):
   GET `https://jsonplaceholder.typicode.com/posts/1`.
 - [`postman-echo`](https://learning.postman.com/docs/developer/echo-api/):
-  GET `https://postman-echo.com/get?demo=apiweave`. The `headers` object is
-  removed from the JSON before display.
+  GET `https://postman-echo.com/get?demo=apiweave`.
+- [`postman-echo-post`](https://learning.postman.com/docs/reference/developer-resources/echo-api):
+  POST `https://postman-echo.com/post` with `Content-Type: application/json`.
+
+Both Postman Echo operations remove the top-level `headers` field from the
+response JSON before display.
 
 Only `postman-echo` accepts `--param`. The built-in `demo=apiweave` stays in the
 query. Each argument splits at the first `=`. Keys start with an ASCII letter
@@ -167,6 +174,23 @@ For added parameters, stderr shows names only. Credential-like names such as
 cannot prevent disclosure: values are sent to Postman Echo and may appear in
 its JSON response. Use only non-sensitive demonstration values.
 
+For POST, both the raw UTF-8 argument and the serialized UTF-8 body must be
+at most 4,096 bytes. The JSON must be an object; nested objects and arrays are
+allowed. Duplicate keys, non-finite numbers, invalid Unicode and JSON nested
+beyond the parser or serializer limits are rejected. The same credential-name
+filter checks object keys at every depth. It checks known names only and does
+not inspect values for secrets.
+
+JSON decimal and exponent-form numbers are parsed using Python's standard
+floating-point representation. Finite values may be rounded or underflow during
+parsing and serialization. Non-finite values and overflow to infinity are
+rejected. APIWeave is not intended for precision-sensitive numeric data.
+
+Stderr reports the submitted body size without printing keys or values.
+APIWeave does not cache or save the body. Postman Echo receives and reflects
+submitted data, and CLI arguments may be visible through shell history and
+process inspection. Use only synthetic, non-sensitive data.
+
 Success writes two-space-indented JSON to stdout. Response text is escaped for
 safe terminal display. Stderr shows the fixed request identity and automatic
 response metadata. The duration runs from connection setup through the body read
@@ -174,10 +198,10 @@ or early stop. The decoded byte count measures the complete body before JSON
 parsing and filtering. It is unavailable when the body was skipped or incomplete.
 A failure before response headers arrive has no HTTP metadata.
 
-Only the two documented GETs are available. The mode accepts no custom URLs,
-methods, headers, credentials, or request bodies. It does not follow redirects,
-retry requests, discover endpoints, traverse links, write to the PokéAPI cache,
-or export files.
+Only the documented operations are available. The mode accepts no custom URLs,
+methods, headers, credentials, or file-based request bodies. It does not follow
+redirects, retry requests, discover endpoints, traverse links, write to the
+PokéAPI cache, or export files.
 
 Manual mode requires direct HTTPS and does not use environment proxies or
 `.netrc`. TLS certificate and hostname verification stay enabled. The CA bundle
