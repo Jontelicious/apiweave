@@ -1,16 +1,19 @@
-"""Inspect API documentation or run a dependent PokéAPI request chain."""
+"""Inspect API documentation, send a demo GET, or run the PokéAPI chain."""
 
 import argparse
 import hashlib
 import json
 import os
 import re
+import ssl
 import sys
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from http import HTTPStatus
+from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
+from io import BufferedReader, StringIO
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,13 +25,21 @@ from openapi_reader import OpenAPIError, inspect_openapi
 SPECIES_LIST_URL = "https://pokeapi.co/api/v2/pokemon-species/"
 TIMEOUT = (3.05, 10)
 CACHE_SECONDS = 24 * 60 * 60
+REQUEST_OPERATIONS = {
+    "jsonplaceholder-post": "https://jsonplaceholder.typicode.com/posts/1",
+    "postman-echo": "https://postman-echo.com/get?demo=apiweave",
+}
+REQUEST_TIMEOUT = 10
+REQUEST_MAX_BODY_BYTES = 64 * 1024
+REQUEST_MAX_JSON_BYTES = 512 * 1024
 MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-BANNER = """\
+VERSION = "0.4.0"
+BANNER = f"""\
     .----------------------------------------------------.
-  o | APIWeave v0.3.0 / API interaction toolkit          | o
+  o | APIWeave v{VERSION} / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -45,6 +56,32 @@ RED = "f38ba8"
 
 class ResponseError(ValueError):
     """The API response could not be used by the workflow."""
+
+
+# This adapter relies on http.client's response_class hook and its use of
+# readline() for chunk size lines and trailers.
+class RequestResponseStream(BufferedReader):
+    reading_body = False
+
+    def makefile(self, _mode):
+        return self
+
+    def readline(self, size=-1):
+        line = super().readline(size)
+        # http.client can accept EOF as the final blank line in a chunked body.
+        if self.reading_body and not line.endswith(b"\r\n"):
+            raise IncompleteRead(b"")
+        return line
+
+
+class RequestResponse(HTTPResponse):
+    def __init__(self, sock, *args, **kwargs):
+        self._stream = RequestResponseStream(sock.makefile("rb", buffering=0))
+        super().__init__(self._stream, *args, **kwargs)
+
+    def begin(self):
+        super().begin()
+        self._stream.reading_body = True
 
 
 @dataclass(frozen=True)
@@ -80,20 +117,20 @@ def report(label, message, colour=BLUE):
     print(f"{label} {message}", file=sys.stderr)
 
 
-def response_metadata(response, duration_ms):
+def response_metadata(method, status, content_type, duration_ms, decoded_bytes):
     reason = ""
     with suppress(ValueError):
-        reason = HTTPStatus(response.status_code).phrase
-    media_type = response.headers.get("Content-Type", "").partition(";")[0]
+        reason = HTTPStatus(status).phrase
+    media_type = content_type.partition(";")[0]
     media_type = media_type.strip(" \t").lower()
     return ResponseMetadata(
         source="HTTP",
-        method=response.request.method,
-        status=response.status_code,
+        method=method,
+        status=status,
         reason=reason,
         media_type=media_type if MEDIA_TYPE.fullmatch(media_type) else None,
         duration_ms=duration_ms,
-        decoded_bytes=len(response.content),
+        decoded_bytes=decoded_bytes,
     )
 
 
@@ -103,10 +140,13 @@ def report_inspection(metadata):
         return
     status = f"{metadata.status} {metadata.reason}".rstrip()
     media_type = metadata.media_type or "content type unavailable"
+    size = "body size unavailable"
+    if metadata.decoded_bytes is not None:
+        size = f"{metadata.decoded_bytes} B decoded"
     report(
         "[INSPECT]",
         f"{metadata.source} | {metadata.method} | {status} | {media_type} | "
-        f"{metadata.duration_ms:.1f} ms | {metadata.decoded_bytes} B decoded",
+        f"{metadata.duration_ms:.1f} ms | {size}",
     )
 
 
@@ -227,7 +267,15 @@ def get_json(url, parse, *, params=None, on_response=None):
             ) from None
         duration_ms = (time.perf_counter() - start) * 1000
     if on_response is not None:
-        on_response(response_metadata(response, duration_ms))
+        on_response(
+            response_metadata(
+                response.request.method,
+                response.status_code,
+                response.headers.get("Content-Type", ""),
+                duration_ms,
+                len(response.content),
+            )
+        )
     response.raise_for_status()
     if 300 <= response.status_code < 400:
         raise ResponseError(f"Unexpected HTTP status {response.status_code}.")
@@ -380,19 +428,158 @@ def run_openapi(path):
     return 0
 
 
+def request_tls_context():
+    ca_bundle = (
+        os.environ.get("REQUESTS_CA_BUNDLE")
+        or os.environ.get("CURL_CA_BUNDLE")
+        or requests.certs.where()
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if os.path.isdir(ca_bundle):
+        context.load_verify_locations(capath=ca_bundle)
+    else:
+        context.load_verify_locations(cafile=ca_bundle)
+    return context
+
+
+def read_request_body(response):
+    status = response.status
+    if not 200 <= status < 300:
+        note = " Redirects are not followed." if 300 <= status < 400 else ""
+        raise ResponseError(f"Request returned HTTP {status}.{note}")
+    if status == HTTPStatus.PARTIAL_CONTENT:
+        raise ResponseError("Response body was incomplete (HTTP 206).")
+
+    encoding = response.getheader("Content-Encoding", "identity").strip().lower()
+    if encoding != "identity":
+        raise ResponseError("Response used unsupported content encoding.")
+
+    transfer_encoding = response.getheader("Transfer-Encoding")
+    content_length = response.getheader("Content-Length")
+    expected_size = response.length
+    if transfer_encoding is not None:
+        if transfer_encoding.lower() != "chunked" or content_length is not None:
+            raise ResponseError(
+                "Response used unsupported or conflicting transfer framing."
+            )
+    elif content_length is not None and (
+        expected_size is None or not re.fullmatch(r"[0-9]+", content_length.strip())
+    ):
+        raise ResponseError("Response body had an invalid Content-Length.")
+
+    # A fixed buffer also bounds reads when transfer framing is malformed.
+    buffer = bytearray(REQUEST_MAX_BODY_BYTES + 1)
+    try:
+        size = response.readinto(buffer)
+    except (HTTPException, ConnectionError):
+        raise ResponseError("Response body was incomplete or malformed.") from None
+    if size > REQUEST_MAX_BODY_BYTES:
+        raise ResponseError("Response body exceeds the 64 KiB limit.")
+    if expected_size is not None and size != expected_size:
+        raise ResponseError("Response body was incomplete.")
+    return buffer[:size]
+
+
+def reject_json_constant(value):
+    raise ValueError(f"Non-standard JSON numeric constant: {value}.")
+
+
+def format_request_json(body, operation):
+    try:
+        data = json.loads(body.decode("utf-8"), parse_constant=reject_json_constant)
+        if operation == "postman-echo" and isinstance(data, dict):
+            data.pop("headers", None)
+        encoder = json.JSONEncoder(indent=2, ensure_ascii=True, allow_nan=False)
+        with StringIO() as output:
+            for part in encoder.iterencode(data):
+                if output.tell() + len(part) + 1 > REQUEST_MAX_JSON_BYTES:
+                    break
+                output.write(part)
+            else:
+                return output.getvalue()
+    except (ValueError, RecursionError):
+        raise ResponseError("Response contained invalid or unsupported JSON.") from None
+    raise ResponseError("Formatted JSON exceeds the 512 KiB limit.")
+
+
+def run_request(operation):
+    url = REQUEST_OPERATIONS[operation]
+    target = urlsplit(url)
+    path = f"{target.path}?{target.query}" if target.query else target.path
+    report("[REQUEST]", f"{operation} | GET {url}", LAVENDER)
+    try:
+        context = request_tls_context()
+    except (OSError, ValueError):
+        report("[ERROR]", "TLS CA bundle is missing or invalid.", RED)
+        return 1
+
+    start = time.perf_counter()
+    try:
+        with closing(
+            HTTPSConnection(target.hostname, timeout=REQUEST_TIMEOUT, context=context)
+        ) as connection:
+            connection.response_class = RequestResponse
+            connection.request(
+                "GET",
+                path,
+                headers={
+                    "Accept": "application/json",
+                    "Accept-Encoding": "identity",
+                    "User-Agent": f"APIWeave/{VERSION}",
+                },
+            )
+            with connection.getresponse() as response:
+                body = None
+                try:
+                    body = read_request_body(response)
+                finally:
+                    report_inspection(
+                        response_metadata(
+                            "GET",
+                            response.status,
+                            response.getheader("Content-Type", ""),
+                            (time.perf_counter() - start) * 1000,
+                            len(body) if body is not None else None,
+                        )
+                    )
+        output = format_request_json(body, operation)
+    except ResponseError as error:
+        message = str(error)
+    except TimeoutError:
+        message = "HTTPS request timed out."
+    except ssl.SSLError:
+        message = "TLS connection failed."
+    except (OSError, HTTPException):
+        message = "HTTPS transport failed while connecting or reading the response."
+    else:
+        print(output)
+        return 0
+
+    report("[ERROR]", message, RED)
+    return 1
+
+
 def main(argv=None):
     parser = BannerParser(
-        description="Inspect a local OpenAPI document or follow a live PokéAPI workflow.",
+        description="Inspect local OpenAPI, send a demo GET, or follow the PokéAPI chain.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     if hasattr(parser, "color"):
         parser.color = False
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--openapi",
         type=file_path,
         metavar="FILE",
         default=argparse.SUPPRESS,
         help="Inspect a local OpenAPI 3.x JSON document without network access",
+    )
+    modes.add_argument(
+        "--request",
+        choices=REQUEST_OPERATIONS,
+        action="append",
+        default=argparse.SUPPRESS,
+        help="Send one fixed public demo GET and show response metadata",
     )
     parser.add_argument(
         "--limit",
@@ -421,12 +608,14 @@ def main(argv=None):
     )
     args = vars(parser.parse_args(argv))
     openapi = args.get("openapi")
-    if (
-        openapi is not None
-        and {"limit", "offset", "export_json", "inspect"} & args.keys()
-    ):
+    request = args.get("request")
+    if request is not None and len(request) != 1:
+        parser.error("--request may be specified only once")
+    pokeapi_options = {"limit", "offset", "export_json", "inspect"}
+    if (openapi is not None or request is not None) and pokeapi_options & args.keys():
+        mode = "--request" if request is not None else "--openapi"
         parser.error(
-            "--openapi cannot be combined with --limit, --offset, --export-json, or --inspect"
+            f"{mode} cannot be combined with --limit, --offset, --export-json, or --inspect"
         )
     limit = args.get("limit", 1)
     offset = args.get("offset", 0)
@@ -437,6 +626,8 @@ def main(argv=None):
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
     if openapi is not None:
         return run_openapi(openapi)
+    if request is not None:
+        return run_request(request[0])
     return run_pokeapi(
         limit,
         offset,

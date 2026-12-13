@@ -1,8 +1,9 @@
-# APIWeave
+# APIWeave v0.4.0
 
 APIWeave is a lightweight Python terminal tool for inspecting API documentation
-and working with API responses. It reads local OpenAPI documents offline and
-demonstrates a live request chain by displaying a Pokémon's evolution family.
+and working with API responses. It reads local OpenAPI documents offline,
+sends individual public demo requests, and demonstrates a live request chain by
+displaying a Pokémon's evolution family.
 
 ## Assignment and status
 
@@ -17,9 +18,9 @@ documentation. APIWeave does not yet retrieve the assignment's flag.
 
 ## Setup on Linux
 
-You need Git and Python 3.10 or later with `venv` and pip. Installing dependencies
-and fetching uncached PokéAPI data require internet access. To clone the private
-repository, you need access and must authenticate with GitHub.
+You need Git and Python 3.10 or later with `venv` and pip. Installing dependencies,
+fetching uncached PokéAPI data, and sending demo requests require internet access.
+To clone the private repository, you need access and must authenticate with GitHub.
 
 ```bash
 git clone https://github.com/Jontelicious/apiweave.git
@@ -38,6 +39,9 @@ python apiweave.py
 python apiweave.py --limit 2 --offset 3
 python apiweave.py --inspect
 python apiweave.py --export-json result.json
+python apiweave.py --request jsonplaceholder-post
+python apiweave.py --request postman-echo
+python apiweave.py --openapi petstore.json
 python apiweave.py --help
 ```
 
@@ -47,13 +51,18 @@ python apiweave.py --help
 - `--inspect`: show response metadata for each PokéAPI stage.
 - `--export-json FILE`: save the result to a new JSON file after a successful
   run. The usual terminal result still appears.
-- `-h`, `--help`: show the banner, both modes, and defaults without network access.
+- `--request OPERATION`: send one fixed public demo GET and show response metadata.
+- `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network access.
+- `-h`, `--help`: show the banner, modes, and defaults without network access.
+
+PokéAPI is the default. `--request` and `--openapi` are mutually exclusive.
+Neither accepts `--limit`, `--offset`, `--export-json`, or `--inspect`.
 
 The program uses a Lavender accent on true-colour terminals. Set `NO_COLOR=1` to
 disable colour manually. Redirected streams are plain text. The banner and
 progress go to stderr during a run; the result goes to stdout. Exit status is `0`
-for success or help, `1` for workflow, export, or document errors, and `2` for
-invalid arguments.
+for success or help, `1` for request, workflow, export, or document errors, and
+`2` for invalid arguments.
 
 The export contains `species` (the selected species) and `evolution` (a tree
 whose nodes have `name` and `evolves_to` fields). It excludes raw API responses
@@ -69,7 +78,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v0.3.0 / API interaction toolkit          | o
+  o | APIWeave v0.4.0 / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -127,6 +136,49 @@ Captured excerpt from a cold inspection and a cached repeat:
 
 Cache hits never report an HTTP status, duration, or decoded HTTP body size.
 
+## Manual demo requests
+
+Select one operation per invocation:
+
+```bash
+python apiweave.py --request jsonplaceholder-post
+python apiweave.py --request postman-echo
+```
+
+- [`jsonplaceholder-post`](https://jsonplaceholder.typicode.com/guide/):
+  GET `https://jsonplaceholder.typicode.com/posts/1`.
+- [`postman-echo`](https://learning.postman.com/docs/developer/echo-api/):
+  GET `https://postman-echo.com/get?demo=apiweave`. The `headers` object is
+  removed from the JSON before display.
+
+Success writes two-space-indented JSON to stdout. Response text is escaped for
+safe terminal display. Stderr shows the fixed request identity and automatic
+response metadata. The duration runs from connection setup through the body read
+or early stop. The decoded byte count measures the complete body before JSON
+parsing and filtering. It is unavailable when the body was skipped or incomplete.
+A failure before response headers arrive has no HTTP metadata.
+
+Only the two documented GETs are available. The mode accepts no custom URLs,
+methods, headers, credentials, or request bodies. It does not follow redirects,
+retry requests, discover endpoints, traverse links, write to the PokéAPI cache,
+or export files.
+
+Manual mode requires direct HTTPS and does not use environment proxies or
+`.netrc`. TLS certificate and hostname verification stay enabled. The CA bundle
+uses the Requests default or the `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE` override.
+The 10-second socket timeout applies to each connection attempt and to socket
+read inactivity. It does not set a total deadline or bound DNS resolution.
+
+The client requests uncompressed responses and rejects other content encodings.
+It reads at most 64 KiB plus one byte to detect oversize, and caps formatted JSON
+at 512 KiB. Non-2xx statuses, transport failures, incomplete responses, oversized
+bodies or output, unsupported encodings, and invalid JSON produce errors on
+stderr and leave stdout empty. HTTP error and redirect bodies are skipped.
+
+Chunked responses require a final CRLF blank line, with or without trailers.
+Python's `http.client` decodes the chunks but does not check that the two-byte
+separator after each chunk's data is CRLF.
+
 ## Offline OpenAPI inspection
 
 Save an OpenAPI document as a local JSON file, then run:
@@ -135,9 +187,7 @@ Save an OpenAPI document as a local JSON file, then run:
 python apiweave.py --openapi petstore.json
 ```
 
-`--openapi FILE` accepts OpenAPI 3.x JSON documents up to 10 MiB. It cannot be
-combined with the PokéAPI options `--limit`, `--offset`, `--export-json`, or
-`--inspect`.
+`--openapi FILE` accepts OpenAPI 3.x JSON documents up to 10 MiB.
 
 The overview covers declared servers, operations under `paths`, parameters,
 request bodies, responses, security requirements, and a component index. The
