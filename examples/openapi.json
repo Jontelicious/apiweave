@@ -1,0 +1,46 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "APIWeave example API",
+    "version": "1.0.0",
+    "description": "Synthetic demonstration document. All data is fictional."
+  },
+  "servers": [
+    {"url": "https://example.invalid/", "description": "Synthetic example server"}
+  ],
+  "paths": {
+    "/species": {
+      "get": {
+        "summary": "List species",
+        "responses": {"200": {"description": "A page of species."}}
+      }
+    },
+    "/species/{name}": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {"type": "string"},
+          "description": "The species name."
+        }
+      ],
+      "get": {
+        "summary": "Show one species",
+        "parameters": [
+          {"name": "limit", "in": "query", "schema": {"type": "integer"}}
+        ],
+        "responses": {"200": {"description": "One species."}}
+      },
+      "post": {
+        "summary": "Register a species observation",
+        "responses": {"201": {"description": "Observation recorded."}}
+      }
+    },
+    "/legacy": {
+      "parameters": [
+        {"name": "limit", "in": "query", "schema": {"type": "integer"}}
+      ]
+    }
+  }
+}

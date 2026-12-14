@@ -1,0 +1,23 @@
+{
+  "schema": "apiweave-response-v1",
+  "apiweave_version": "1.0.0",
+  "operation": "postman-echo",
+  "metadata": {
+    "source": "HTTP",
+    "method": "GET",
+    "status": 200,
+    "reason": "OK",
+    "media_type": "application/json",
+    "duration_ms": 150,
+    "decoded_bytes": 129
+  },
+  "response": {
+    "service": "example",
+    "page": 2,
+    "next": "https://example.invalid/api/items?page=3",
+    "items": [
+      {"id": 1, "name": "alpha-prime"},
+      {"id": 3, "name": "gamma"}
+    ]
+  }
+}

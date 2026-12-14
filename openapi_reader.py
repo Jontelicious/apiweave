@@ -273,7 +273,7 @@ def describe_paths(paths, method=None, path_filter=None):
             if method is None or method_matches(name, method)
         ]
         # Skip path-level metadata when the filters select none of its operations.
-        if method is not None and not matching:
+        if (method is not None or path_filter is not None) and not matching:
             continue
         path = text(path, "path")
         yield from (f"\n{path}  Path server: {server}" for server in servers(item))

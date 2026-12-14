@@ -129,7 +129,8 @@ class RequestModeTests(unittest.TestCase):
         status, stdout, stderr = run_cli("--help")
         self.assertEqual((status, stderr), (0, ""))
         for text in (
-            "v0.9.0",
+            "v1.0.0",
+            "--version",
             "jsonplaceholder-post",
             "postman-echo",
             "postman-echo-post",
@@ -158,6 +159,34 @@ class RequestModeTests(unittest.TestCase):
                 status, stdout, stderr = run_cli(*args)
                 self.assertEqual((status, stdout), (2, ""))
                 self.assertIn("error:", stderr)
+        self.https.assert_not_called()
+
+    def test_version_is_offline_and_standalone(self):
+        status, stdout, stderr = run_cli("--version")
+        self.assertEqual(
+            (status, stdout, stderr), (0, f"APIWeave {apiweave.VERSION}\n", "")
+        )
+        self.https.assert_not_called()
+        for args in (
+            ("--version", "--openapi", "spec.json"),
+            ("--version", "--request", "postman-echo"),
+            ("--version", "--read-response", "snapshot.json"),
+            ("--version", "--compare-responses", "a.json", "b.json"),
+            ("--version", "--limit", "1"),
+            ("--version", "--offset", "0"),
+            ("--version", "--export-json", "result.json"),
+            ("--version", "--inspect"),
+            ("--version", "--openapi-method", "GET"),
+            ("--version", "--openapi-path", "/pets"),
+            ("--version", "--param", "topic=one"),
+            ("--version", "--json", "{}"),
+            ("--version", "--save-response", "snapshot.json"),
+        ):
+            with self.subTest(args=args):
+                status, stdout, stderr = run_cli(*args)
+                self.assertEqual((status, stdout), (2, ""))
+                self.assertIn("error:", stderr)
+                self.assertIn("--version cannot be combined", stderr)
         self.https.assert_not_called()
 
     def test_argparse_errors_do_not_echo_raw_arguments(self):
@@ -450,7 +479,7 @@ class RequestModeTests(unittest.TestCase):
                     json.loads(snapshot),
                     {
                         "schema": "apiweave-response-v1",
-                        "apiweave_version": "0.9.0",
+                        "apiweave_version": "1.0.0",
                         "operation": operation,
                         "metadata": {
                             "source": "HTTP",
@@ -1028,7 +1057,7 @@ class OpenApiFilterTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("--openapi-method METHOD", stdout)
         self.assertIn("--openapi-path PATH", stdout)
-        self.assertIn("v0.9.0", stdout)
+        self.assertIn("v1.0.0", stdout)
 
     def test_unfiltered_report_is_unchanged(self):
         self.write(self.fixture())
@@ -1065,6 +1094,52 @@ class OpenApiFilterTests(unittest.TestCase):
         )
         self.assertEqual(status, 0)
         self.assertNotIn("/only-ref", stdout)
+
+    def test_path_only_filter_skips_zero_operation_path_items(self):
+        self.write(
+            self.fixture(
+                extra=[
+                    (
+                        "/meta-only",
+                        {
+                            "parameters": [
+                                {
+                                    "name": "limit",
+                                    "in": "query",
+                                    "schema": {"type": "integer"},
+                                }
+                            ]
+                        },
+                    ),
+                    ("/only-ref", {"$ref": "#/components/pathItems/P"}),
+                ]
+            )
+        )
+        for path_filter in ("/meta-only", "/only-ref"):
+            with self.subTest(path_filter=path_filter):
+                status, stdout, _ = run_cli(
+                    "--openapi", str(self.spec), "--openapi-path", path_filter
+                )
+                self.assertEqual(status, 0)
+                self.assertIn(
+                    "Operations: 0 of 8 match the given filters.",
+                    stdout.splitlines(),
+                )
+                self.assertIn("No matching operations.", stdout.splitlines())
+                for absent in (
+                    "/meta-only",
+                    "/only-ref",
+                    "Path-level parameter",
+                    "ref #",
+                ):
+                    self.assertNotIn(absent, stdout)
+
+        status, stdout, _ = run_cli(
+            "--openapi", str(self.spec), "--openapi-path", "/meta-only/extra"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn("No matching operations.", stdout.splitlines())
+        self.assertNotIn("Path-level parameter", stdout)
 
     def test_method_filter_matches_standard_methods_in_any_case(self):
         self.write(self.fixture())
@@ -1248,6 +1323,10 @@ class OpenApiFilterTests(unittest.TestCase):
             ),
             (("--openapi", spec, "--openapi-path", "pets"), "--openapi-path must be"),
             (("--openapi", spec, "--openapi-path", ""), "--openapi-path must be"),
+            (
+                ("--openapi", spec, "--openapi", spec),
+                "--openapi may be specified only once",
+            ),
             (
                 ("--openapi", spec, "--openapi-method", "GET", "--limit", "1"),
                 "--limit",

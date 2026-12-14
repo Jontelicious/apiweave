@@ -1,0 +1,23 @@
+{
+  "schema": "apiweave-response-v1",
+  "apiweave_version": "1.0.0",
+  "operation": "postman-echo",
+  "metadata": {
+    "source": "HTTP",
+    "method": "GET",
+    "status": 200,
+    "reason": "OK",
+    "media_type": "application/json",
+    "duration_ms": 180,
+    "decoded_bytes": 118
+  },
+  "response": {
+    "service": "example",
+    "page": 1,
+    "total": 2,
+    "items": [
+      {"id": 1, "name": "alpha"},
+      {"id": 2, "name": "beta"}
+    ]
+  }
+}

@@ -71,7 +71,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "0.9.0"
+VERSION = "1.0.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION} / API interaction toolkit          | o
@@ -809,9 +809,16 @@ def main(argv=None):
     modes.add_argument(
         "--openapi",
         type=file_path,
+        action="append",
         metavar="FILE",
         default=argparse.SUPPRESS,
         help="Inspect a local OpenAPI 3.x JSON document without network access",
+    )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Show the application version and exit without network access",
     )
     parser.add_argument(
         "--openapi-method",
@@ -899,7 +906,16 @@ def main(argv=None):
         help="Show metadata for each PokéAPI response or cache hit",
     )
     args = vars(parser.parse_args(argv))
+    if args.get("version"):
+        others = [name for name in args if name != "version"]
+        if others:
+            parser.usage_error("--version cannot be combined with other options")
+        print(f"APIWeave {VERSION}")
+        return 0
     openapi = args.get("openapi")
+    if openapi is not None and len(openapi) > 1:
+        parser.usage_error("--openapi may be specified only once")
+    openapi = openapi[0] if openapi else None
     openapi_methods = args.get("openapi_method", ())
     openapi_paths = args.get("openapi_path", ())
     if (openapi_methods or openapi_paths) and openapi is None:

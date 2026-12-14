@@ -1,9 +1,21 @@
-# APIWeave v0.9.0
+# APIWeave v1.0.0
 
 APIWeave is a lightweight Python terminal tool for inspecting API documentation
 and working with API responses. It reads local OpenAPI documents offline,
 sends individual public demo requests, and demonstrates a live request chain by
 displaying a Pokémon's evolution family.
+
+## Features
+
+- PokéAPI evolution-chain workflow with response caching, metadata inspection,
+  and optional JSON export.
+- Fixed public demo requests (JSONPlaceholder, Postman Echo) with automatic
+  HTTP response metadata and optional snapshot saving.
+- Offline inspection of local OpenAPI 3.x documents with method and path
+  filtering.
+- Offline inspection and comparison of `apiweave-response-v1` response
+  snapshots, including snapshots from earlier APIWeave versions.
+- One runtime dependency: `requests`.
 
 ## Assignment and status
 
@@ -41,10 +53,10 @@ python apiweave.py --inspect
 python apiweave.py --export-json result.json
 python apiweave.py --request jsonplaceholder-post
 python apiweave.py --request postman-echo
-python apiweave.py --openapi petstore.json
-python apiweave.py --openapi petstore.json --openapi-method GET
-python apiweave.py --openapi petstore.json --openapi-path /pet/findByStatus
-python apiweave.py --openapi petstore.json --openapi-method GET --openapi-path /pet/findByStatus
+python apiweave.py --openapi examples/openapi.json
+python apiweave.py --openapi examples/openapi.json --openapi-method GET
+python apiweave.py --openapi examples/openapi.json --openapi-path /species
+python apiweave.py --version
 python apiweave.py --help
 ```
 
@@ -63,7 +75,8 @@ python apiweave.py --help
   `--request` only.
 - `--read-response FILE`: inspect a saved response snapshot offline.
 - `--compare-responses BEFORE AFTER`: compare two saved response snapshots offline.
-- `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network access.
+- `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network
+  access. May be specified only once per invocation.
 - `--openapi-method METHOD`: with `--openapi`, show only operations with this
   method. Standard methods match in any case; custom `additionalOperations`
   names match exactly. The value must be an ASCII letter followed by at most
@@ -71,6 +84,9 @@ python apiweave.py --help
 - `--openapi-path PATH`: with `--openapi`, show only operations whose
   documented path equals `PATH` exactly. The value must start with `/`.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
+- `--version`: print `APIWeave 1.0.0` and exit `0` without network access,
+  banner output, cache creation, or file access. It cannot be combined with
+  other options.
 
 PokéAPI is the default. `--request` and `--openapi` are mutually exclusive.
 Neither accepts `--limit`, `--offset`, `--export-json`, or `--inspect`.
@@ -87,7 +103,8 @@ documented string, including template placeholders such as `/pet/{petId}`; no
 patterns or wildcards are applied. A standard method name such as `QUERY` also
 matches a custom `additionalOperations` entry spelled `QUERY`, while custom
 names beyond the nine standard methods are case-sensitive. Filter values are
-never echoed in error messages. Invalid or repeated filter arguments exit `2`
+never echoed in error messages. Invalid or repeated filter arguments, and a
+repeated `--openapi`, exit `2`
 before the document is read.
 
 The program uses a Lavender accent on true-colour terminals. Set `NO_COLOR=1` to
@@ -104,13 +121,38 @@ are never overwritten. If temporary file cleanup fails after the report is
 saved, APIWeave prints a warning and exits successfully. Without
 `--export-json`, APIWeave saves no report.
 
+## Offline examples
+
+The `examples/` directory contains small synthetic files so every offline mode
+can be tried without downloading a document or capturing a snapshot. Run the
+commands from the repository root:
+
+```bash
+python apiweave.py --openapi examples/openapi.json
+python apiweave.py --openapi examples/openapi.json --openapi-method GET
+python apiweave.py --openapi examples/openapi.json --openapi-path /species
+python apiweave.py --openapi examples/openapi.json --openapi-method GET --openapi-path /species/{name}
+python apiweave.py --openapi examples/openapi.json --openapi-path /legacy
+python apiweave.py --read-response examples/response-before.json
+python apiweave.py --compare-responses examples/response-before.json examples/response-after.json
+```
+
+`examples/openapi.json` demonstrates shared path-level parameters, inline
+operation parameters, and filtering. It also contains `/legacy`, a path item
+with only path-level metadata and no operations: path-only filtering skips it
+and reports `No matching operations.` `examples/response-before.json` and
+`examples/response-after.json` are valid `apiweave-response-v1` snapshots whose
+comparison reports separate metadata and response changes. All example data is
+fictional; the files contain no credentials, private service information, or
+captured personal data.
+
 ### PokéAPI example output
 
 Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v0.9.0 / API interaction toolkit          | o
+  o | APIWeave v1.0.0 / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -325,6 +367,9 @@ python apiweave.py --openapi petstore.json --openapi-path /pet/findByStatus
 python apiweave.py --openapi petstore.json --openapi-method GET --openapi-path /pet/findByStatus
 ```
 
+The bundled `examples/openapi.json` works with the same commands (see
+[Offline examples](#offline-examples)).
+
 `--openapi FILE` accepts OpenAPI 3.x JSON documents up to 10 MiB.
 
 The overview covers declared servers, operations under `paths`, parameters,
@@ -338,7 +383,9 @@ encode are escaped.
 
 With `--openapi-method` or `--openapi-path`, only matching operations appear.
 A path is shown only when at least one of its operations matches, and then
-with its servers, reference label and shared parameters. The matching and
+with its servers, reference label and shared parameters. Reference-only and
+metadata-only path items match no operations and are skipped whenever a filter
+is active; unfiltered reports still list them. The matching and
 total operation counts appear before any truncation. See the filter rules in
 the usage section above.
 
@@ -390,6 +437,50 @@ in `$XDG_CACHE_HOME/apiweave` if `XDG_CACHE_HOME` is an absolute path, or in
 `~/.cache/apiweave` otherwise. Each stage reports `(HTTP)` or `(cache)`.
 Mismatched details or chains are rejected before they are saved. If a cached
 response fails validation, APIWeave fetches a fresh copy.
+
+## Architecture
+
+APIWeave is a single-command terminal application with no packaging layer:
+
+- `apiweave.py` — CLI entry point: argument validation, the PokéAPI workflow,
+  fixed demo requests, snapshot export, and terminal rendering.
+- `openapi_reader.py` — offline OpenAPI 3.x reader with bounded parsing,
+  filtering, and terminal-safe report rendering.
+- `response_snapshot.py` — snapshot validation, structural reading, and
+  comparison.
+
+The fixed demo operations use Python's standard-library `http.client` with a
+custom streaming response class. The PokéAPI workflow uses the `requests`
+package, the only runtime dependency. All reports are size-bounded and escaped
+for safe terminal display, error messages are sanitized, and the tool performs
+only the documented, fixed requests against public demo services.
+
+## Testing and development
+
+Run the regression suite with explicit unittest discovery:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Lint and format checks use Ruff, a development tool that is not a runtime
+dependency:
+
+```bash
+ruff check .
+ruff format --check .
+```
+
+The application's only runtime dependency is `requests`
+(`requirements.txt`). The virtual environment, Ruff, and the test suite are
+not needed to run APIWeave.
+
+## Python compatibility
+
+- AgentVM: CPython 3.14.10 — verified for this release.
+- Linux Mint: CPython 3.12.3 — verified for this release.
+- Python 3.10 is the intended minimum. Compatibility with 3.10 and 3.11 has
+  not been verified for this release.
 
 ## Troubleshooting
 
