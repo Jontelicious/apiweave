@@ -129,7 +129,7 @@ class RequestModeTests(unittest.TestCase):
         status, stdout, stderr = run_cli("--help")
         self.assertEqual((status, stderr), (0, ""))
         for text in (
-            "v0.7.0",
+            "v0.8.0",
             "jsonplaceholder-post",
             "postman-echo",
             "postman-echo-post",
@@ -137,6 +137,8 @@ class RequestModeTests(unittest.TestCase):
             "--param KEY=VALUE",
             "--json OBJECT",
             "--save-response FILE",
+            "--read-response FILE",
+            "--compare-responses BEFORE AFTER",
         ):
             self.assertIn(text, stdout)
 
@@ -448,7 +450,7 @@ class RequestModeTests(unittest.TestCase):
                     json.loads(snapshot),
                     {
                         "schema": "apiweave-response-v1",
-                        "apiweave_version": "0.7.0",
+                        "apiweave_version": "0.8.0",
                         "operation": operation,
                         "metadata": {
                             "source": "HTTP",
@@ -757,6 +759,211 @@ class RequestModeTests(unittest.TestCase):
         self.assertIn("content type unavailable", plain[2])
         for char in ("\x1b", "\x7f", "\x9b", "\u202e"):
             self.assertNotIn(char, plain[1] + plain[2])
+
+
+class SnapshotAnalysisTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.before = Path(directory.name) / "before.json"
+        self.after = Path(directory.name) / "after.json"
+        for name in ("HTTPSConnection", "request_tls_context", "requests.Session"):
+            patcher = patch(
+                f"apiweave.{name}", side_effect=AssertionError("Unexpected network")
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def snapshot(self, response, *, operation="postman-echo", **metadata):
+        return {
+            "schema": "apiweave-response-v1",
+            "apiweave_version": "0.7.0",
+            "operation": operation,
+            "metadata": {
+                "source": "HTTP",
+                "method": "GET",
+                "status": 200,
+                "reason": "OK",
+                "media_type": "application/json",
+                "duration_ms": 1.0,
+                "decoded_bytes": 100,
+                **metadata,
+            },
+            "response": response,
+        }
+
+    def write(self, path, snapshot):
+        path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    def test_reads_structure_and_metadata_without_response_values(self):
+        data = self.snapshot(
+            {"key/\x1b~\né": ["fixture-value"], "": None},
+            status=299,
+            reason="",
+            media_type=None,
+        )
+        self.write(self.before, data)
+        original = self.before.read_bytes()
+        status, stdout, stderr = run_cli("--read-response", str(self.before))
+        self.assertEqual(status, 0)
+        self.assertNotIn("[ERROR]", stderr)
+        for line in (
+            'apiweave_version: "0.7.0"',
+            "status: 299",
+            "media_type: null",
+            "Root: object (2 fields)",
+            r'  "/key~1\u001b~0\n\u00e9": array',
+            '  "/": null',
+        ):
+            self.assertIn(line, stdout.splitlines())
+        self.assertNotIn("\x1b", stdout)
+        self.assertNotIn("fixture-value", stdout + stderr)
+        self.assertEqual(self.before.read_bytes(), original)
+
+    def test_compares_metadata_and_response_separately(self):
+        self.write(
+            self.before,
+            self.snapshot(
+                {"same": {"a": 1, "b": 2}, "list": ["old-value", False, 7], "gone": [1]}
+            ),
+        )
+        self.write(
+            self.after,
+            self.snapshot(
+                {
+                    "new/key~": {"child": 1},
+                    "list": ["new-value", 0],
+                    "same": {"b": 2, "a": 1.0},
+                },
+                operation="postman-echo-post",
+                method="POST",
+            ),
+        )
+        originals = (self.before.read_bytes(), self.after.read_bytes())
+        status, stdout, stderr = run_cli(
+            "--compare-responses", str(self.before), str(self.after)
+        )
+        self.assertEqual(status, 0)
+        metadata, response = stdout.split("Response changes:\n")
+        self.assertIn("Warning: snapshots describe different operations.", metadata)
+        self.assertIn('method: "GET" to "POST"', metadata)
+        self.assertEqual(
+            response.splitlines(),
+            [
+                'Removed "/gone" (array)',
+                'Changed "/list/0" (string)',
+                'Changed "/list/1": boolean to number',
+                'Removed "/list/2" (number)',
+                'Added "/new~1key~0" (object)',
+            ],
+        )
+        for value in ("old-value", "new-value"):
+            self.assertNotIn(value, stdout + stderr)
+        self.assertEqual((self.before.read_bytes(), self.after.read_bytes()), originals)
+
+    def test_compares_array_order_and_root_values(self):
+        for before, after, expected in (
+            (
+                ["a", "b"],
+                ["b", "a", None],
+                'Changed "/0" (string)\nChanged "/1" (string)\nAdded "/2" (null)',
+            ),
+            (None, {}, 'Changed "": null to object'),
+            ({"b": 1.0, "a": 2}, {"a": 2, "b": 1}, "  None."),
+        ):
+            with self.subTest(expected=expected):
+                self.write(self.before, self.snapshot(before))
+                self.write(self.after, self.snapshot(after))
+                status, stdout, _ = run_cli(
+                    "--compare-responses", str(self.before), str(self.after)
+                )
+                self.assertEqual(status, 0)
+                self.assertEqual(
+                    stdout.split("Response changes:\n")[1], expected + "\n"
+                )
+
+    def test_snapshot_analysis_rejects_mixed_and_repeated_options(self):
+        read = ("--read-response", str(self.before))
+        compare = ("--compare-responses", str(self.before), str(self.after))
+        with patch("apiweave.load_snapshot") as load:
+            for args in (
+                read + read,
+                compare + compare,
+                read + compare,
+                read + ("--openapi", "spec.json"),
+                compare + ("--request", "postman-echo"),
+                read + ("--limit", "1"),
+                read + ("--offset", "0"),
+                compare + ("--inspect",),
+                compare + ("--export-json", "result.json"),
+                read + ("--param", "demo=x"),
+                read + ("--json", "{}"),
+                compare + ("--save-response", "result.json"),
+                ("--compare-responses", str(self.before)),
+            ):
+                with self.subTest(args=args):
+                    status, stdout, stderr = run_cli(*args)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("error:", stderr)
+            load.assert_not_called()
+
+    def test_invalid_snapshots_fail_without_partial_output(self):
+        valid = self.snapshot(None)
+        self.write(self.before, valid)
+        prefix = json.dumps(valid)[: -len("null}")]
+        missing = dict(valid)
+        del missing["response"]
+        missing_metadata = self.snapshot({})
+        del missing_metadata["metadata"]["reason"]
+        for data, error in (
+            (b'{"fixture-secret":', "valid UTF-8 JSON"),
+            (b"\xff", "valid UTF-8 JSON"),
+            (b" " * (512 * 1024 + 1), "512 KiB"),
+            (json.dumps({**valid, "schema": "v2"}).encode(), "apiweave-response-v1"),
+            (json.dumps(missing).encode(), "missing the response"),
+            (json.dumps(missing_metadata).encode(), "complete HTTP"),
+            (json.dumps(self.snapshot(None, status=True)).encode(), "Invalid HTTP"),
+            (json.dumps(self.snapshot(None, duration_ms=-1)).encode(), "Invalid HTTP"),
+            (
+                json.dumps(self.snapshot(None, decoded_bytes=-1)).encode(),
+                "Invalid HTTP",
+            ),
+            ((prefix + r'{"a":1,"\u0061":2}}').encode(), "Duplicate JSON"),
+            ((prefix + "NaN}").encode(), "must be finite"),
+            ((prefix + "1e9999}").encode(), "must be finite"),
+            (
+                (prefix + "[" * 513 + "0" + "]" * 513 + "}").encode(),
+                "nested too deeply",
+            ),
+        ):
+            with self.subTest(error=error):
+                self.after.write_bytes(data)
+                status, stdout, stderr = run_cli(
+                    "--compare-responses", str(self.before), str(self.after)
+                )
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn("AFTER: ", stderr)
+                self.assertIn(error, stderr)
+                self.assertNotIn("fixture-secret", stderr)
+
+    def test_snapshot_reader_rejects_special_files(self):
+        os.mkfifo(self.before)
+        status, stdout, stderr = run_cli("--read-response", str(self.before))
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("regular local file", stderr)
+
+    def test_large_comparison_marks_incomplete_output(self):
+        self.write(self.before, self.snapshot({}))
+        self.write(self.after, self.snapshot({f"field{i}": 0 for i in range(12000)}))
+        status, stdout, _ = run_cli(
+            "--compare-responses", str(self.before), str(self.after)
+        )
+        self.assertEqual(status, 0)
+        self.assertIn('Added "/field0" (number)\n', stdout)
+        self.assertTrue(
+            stdout.endswith("Report truncated at 256 KiB; results are incomplete.\n")
+        )
+        self.assertLessEqual(len(stdout.encode()), 256 * 1024)
 
 
 class ExistingModeTests(unittest.TestCase):

@@ -1,0 +1,226 @@
+"""Read and compare local APIWeave response snapshots."""
+
+import json
+import math
+import os
+import stat
+
+from openapi_reader import MAX_REPORT_BYTES, bounded_join
+
+SNAPSHOT_SCHEMA = "apiweave-response-v1"
+MAX_SNAPSHOT_BYTES = 512 * 1024
+MAX_RESPONSE_DEPTH = 512
+TRUNCATION_NOTICE = "Report truncated at 256 KiB; results are incomplete."
+METADATA_FIELDS = (
+    "source",
+    "method",
+    "status",
+    "reason",
+    "media_type",
+    "duration_ms",
+    "decoded_bytes",
+)
+JSON_TYPES = {
+    dict: "object",
+    list: "array",
+    str: "string",
+    bool: "boolean",
+    int: "number",
+    float: "number",
+    type(None): "null",
+}
+
+
+class SnapshotError(ValueError):
+    """A snapshot could not be read or validated."""
+
+
+def unique_object(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise SnapshotError("Duplicate JSON object key.")
+        data[key] = value
+    return data
+
+
+def reject_nonfinite(_value):
+    raise SnapshotError("JSON numbers must be finite.")
+
+
+def finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        reject_nonfinite(text)
+    return value
+
+
+def check_depth(value, depth=0):
+    if depth > MAX_RESPONSE_DEPTH:
+        raise SnapshotError("Snapshot response is nested too deeply.")
+    if isinstance(value, dict):
+        for item in value.values():
+            check_depth(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            check_depth(item, depth + 1)
+
+
+def validate_metadata(metadata):
+    if not isinstance(metadata, dict) or not all(
+        field in metadata for field in METADATA_FIELDS
+    ):
+        raise SnapshotError("Expected complete HTTP response metadata.")
+
+    status = metadata["status"]
+    duration = metadata["duration_ms"]
+    size = metadata["decoded_bytes"]
+    media_type = metadata["media_type"]
+    if (
+        metadata["source"] != "HTTP"
+        or metadata["method"] not in ("GET", "POST")
+        or type(status) is not int
+        or not 200 <= status < 300
+        or status == 206
+        or not isinstance(metadata["reason"], str)
+        or (media_type is not None and not isinstance(media_type, str))
+        or type(duration) not in (int, float)
+        or duration < 0
+        or type(size) is not int
+        or not 0 <= size <= 64 * 1024
+    ):
+        raise SnapshotError("Invalid HTTP response metadata.")
+
+
+def load_snapshot(path):
+    try:
+        # Open without blocking so special files can be rejected before reading.
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise SnapshotError("Expected a regular local file.")
+            with os.fdopen(descriptor, "rb", closefd=False) as file:
+                data = file.read(MAX_SNAPSHOT_BYTES + 1)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        raise SnapshotError("Could not read the snapshot file.") from None
+    if len(data) > MAX_SNAPSHOT_BYTES:
+        raise SnapshotError("Snapshot exceeds the 512 KiB size limit.")
+
+    try:
+        snapshot = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=unique_object,
+            parse_constant=reject_nonfinite,
+            parse_float=finite_float,
+        )
+    except SnapshotError:
+        raise
+    except RecursionError:
+        raise SnapshotError("Snapshot response is nested too deeply.") from None
+    except ValueError:
+        raise SnapshotError("Snapshot must contain valid UTF-8 JSON.") from None
+
+    if not isinstance(snapshot, dict) or snapshot.get("schema") != SNAPSHOT_SCHEMA:
+        raise SnapshotError("Expected an apiweave-response-v1 snapshot.")
+    for field in ("apiweave_version", "operation"):
+        if not isinstance(snapshot.get(field), str) or not snapshot[field]:
+            raise SnapshotError(f"Expected non-empty text for {field}.")
+    if "response" not in snapshot:
+        raise SnapshotError("Snapshot is missing the response field.")
+    validate_metadata(snapshot.get("metadata"))
+    check_depth(snapshot["response"])
+    return snapshot
+
+
+def pointer(path):
+    parts = (str(part).replace("~", "~0").replace("/", "~1") for part in path)
+    return json.dumps("".join(f"/{part}" for part in parts), ensure_ascii=True)
+
+
+def describe_response(value):
+    kind = JSON_TYPES[type(value)]
+    if kind == "object":
+        yield f"Root: object ({len(value)} fields)"
+        for key in sorted(value):
+            yield f"  {pointer((key,))}: {JSON_TYPES[type(value[key])]}"
+    elif kind == "array":
+        yield f"Root: array ({len(value)} items)"
+    else:
+        yield f"Root: {kind}"
+
+
+def changes(before, after, path=()):
+    old_kind = JSON_TYPES[type(before)]
+    new_kind = JSON_TYPES[type(after)]
+    if old_kind != new_kind:
+        yield f"Changed {pointer(path)}: {old_kind} to {new_kind}"
+    elif old_kind == "object":
+        for key in sorted(before.keys() | after.keys()):
+            child = (*path, key)
+            if key not in before:
+                yield f"Added {pointer(child)} ({JSON_TYPES[type(after[key])]})"
+            elif key not in after:
+                yield f"Removed {pointer(child)} ({JSON_TYPES[type(before[key])]})"
+            else:
+                yield from changes(before[key], after[key], child)
+    elif old_kind == "array":
+        for index, (old, new) in enumerate(zip(before, after)):
+            yield from changes(old, new, (*path, index))
+        for index in range(len(after), len(before)):
+            yield f"Removed {pointer((*path, index))} ({JSON_TYPES[type(before[index])]})"
+        for index in range(len(before), len(after)):
+            yield f"Added {pointer((*path, index))} ({JSON_TYPES[type(after[index])]})"
+    elif before != after:
+        yield f"Changed {pointer(path)} ({old_kind})"
+
+
+def snapshot_metadata(snapshot):
+    return {
+        "operation": snapshot["operation"],
+        "apiweave_version": snapshot["apiweave_version"],
+        **{field: snapshot["metadata"][field] for field in METADATA_FIELDS},
+    }
+
+
+def report_lines(before, after):
+    old_metadata = snapshot_metadata(before)
+    if after is None:
+        yield "OFFLINE RESPONSE SNAPSHOT"
+        for field, value in old_metadata.items():
+            yield f"{field}: {json.dumps(value, ensure_ascii=True)}"
+        yield "Response structure:"
+        yield from describe_response(before["response"])
+        return
+
+    yield "OFFLINE RESPONSE COMPARISON"
+    if before["operation"] != after["operation"]:
+        yield "Warning: snapshots describe different operations."
+    new_metadata = snapshot_metadata(after)
+    yield "Metadata changes:"
+    changed = False
+    for field, old in old_metadata.items():
+        new = new_metadata[field]
+        if old != new:
+            changed = True
+            yield f"  {field}: {json.dumps(old, ensure_ascii=True)} to {json.dumps(new, ensure_ascii=True)}"
+    if not changed:
+        yield "  None."
+    yield "Response changes:"
+    differences = changes(before["response"], after["response"])
+    first = next(differences, None)
+    if first is None:
+        yield "  None."
+    else:
+        yield first
+        yield from differences
+
+
+def snapshot_report(before, after=None):
+    return bounded_join(
+        report_lines(before, after),
+        "\n",
+        limit=MAX_REPORT_BYTES - 1,
+        notice=TRUNCATION_NOTICE,
+    )

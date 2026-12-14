@@ -1,4 +1,4 @@
-# APIWeave v0.7.0
+# APIWeave v0.8.0
 
 APIWeave is a lightweight Python terminal tool for inspecting API documentation
 and working with API responses. It reads local OpenAPI documents offline,
@@ -58,6 +58,8 @@ python apiweave.py --help
   and rejected in other modes. It cannot be combined with `--param`.
 - `--save-response FILE`: save a response snapshot to a new file. Use once with
   `--request` only.
+- `--read-response FILE`: inspect a saved response snapshot offline.
+- `--compare-responses BEFORE AFTER`: compare two saved response snapshots offline.
 - `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network access.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
 
@@ -84,7 +86,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v0.7.0 / API interaction toolkit          | o
+  o | APIWeave v0.8.0 / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -254,6 +256,39 @@ The error goes to stderr and the command exits `1`. A preflight failure also
 exits `1`, before a request is sent. Temporary files are cleaned up on
 success or failure. A cleanup error warns that artifacts may remain; a
 snapshot already saved still counts as a success.
+
+### Offline snapshot analysis
+
+```bash
+python apiweave.py --read-response echo-get.json
+python apiweave.py --compare-responses echo-get.json echo-post.json
+```
+
+These are standalone modes. They accept regular UTF-8 `apiweave-response-v1`
+JSON files up to 512 KiB each, including snapshots from APIWeave v0.7.0.
+Malformed JSON, duplicate keys, non-finite numbers, invalid metadata, and
+responses nested more than 512 levels deep are rejected. The commands do not
+modify input files or contact a server.
+
+Reading shows HTTP metadata and the response's root type. Objects list
+immediate field names and types; arrays show their length. Comparisons list
+metadata changes separately and warn when the operations differ. Object key
+order is ignored, but arrays are compared by index, so inserting or moving an
+item can produce several differences. An added or removed subtree appears
+once, at its root.
+
+Response changes show paths and types without printing response values. Paths
+use quoted JSON Pointer notation: `""` is the response root, `/` separates
+segments, `~1` represents a slash in a key, and `~0` represents a tilde.
+Numbers use standard Python floating-point parsing; for example, `1` and
+`1.0` compare equal, and rounding or underflow can hide numeric differences.
+Booleans are distinct from numbers.
+
+Field names and metadata can still contain sensitive information. Reports
+escape untrusted text and explicitly mark incomplete output when the 256 KiB
+report limit is reached. A completed command exits `0`, even when differences
+exist or the report is truncated. Input errors exit `1`; invalid option
+combinations exit `2`.
 
 ## Offline OpenAPI inspection
 

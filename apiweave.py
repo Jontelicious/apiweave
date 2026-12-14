@@ -22,6 +22,13 @@ import requests
 from urllib3.exceptions import ReadTimeoutError
 
 from openapi_reader import OpenAPIError, inspect_openapi
+from response_snapshot import (
+    MAX_SNAPSHOT_BYTES,
+    SNAPSHOT_SCHEMA,
+    SnapshotError,
+    load_snapshot,
+    snapshot_report,
+)
 
 SPECIES_LIST_URL = "https://pokeapi.co/api/v2/pokemon-species/"
 TIMEOUT = (3.05, 10)
@@ -33,7 +40,7 @@ REQUEST_OPERATIONS = {
 }
 REQUEST_TIMEOUT = 10
 REQUEST_MAX_BODY_BYTES = 64 * 1024
-REQUEST_MAX_JSON_BYTES = 512 * 1024
+REQUEST_MAX_JSON_BYTES = MAX_SNAPSHOT_BYTES
 REQUEST_MAX_POST_BYTES = 4096
 REQUEST_MAX_PARAMS = 8
 REQUEST_MAX_QUERY_BYTES = 1024
@@ -64,7 +71,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION} / API interaction toolkit          | o
@@ -488,6 +495,19 @@ def run_openapi(path):
     return 0
 
 
+def run_snapshot_analysis(paths):
+    snapshots = []
+    labels = ("BEFORE", "AFTER") if len(paths) == 2 else ("FILE",)
+    for label, path in zip(labels, paths):
+        try:
+            snapshots.append(load_snapshot(path))
+        except SnapshotError as error:
+            report("[ERROR]", f"{label}: {error}", RED)
+            return 1
+    print(snapshot_report(*snapshots))
+    return 0
+
+
 def request_tls_context():
     ca_bundle = (
         os.environ.get("REQUESTS_CA_BUNDLE")
@@ -584,7 +604,7 @@ def snapshot_destination_error(path):
 
 def save_response_snapshot(path, operation, metadata, data):
     snapshot = {
-        "schema": "apiweave-response-v1",
+        "schema": SNAPSHOT_SCHEMA,
         "apiweave_version": VERSION,
         "operation": operation,
         "metadata": asdict(metadata),
@@ -778,7 +798,8 @@ def run_request(
 
 def main(argv=None):
     parser = BannerParser(
-        description="Inspect local OpenAPI, send a demo request, or follow the PokéAPI chain.",
+        description="Inspect local OpenAPI or response snapshots, send a demo request, "
+        "or follow the PokéAPI chain.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         exit_on_error=False,
     )
@@ -798,6 +819,23 @@ def main(argv=None):
         action="append",
         default=argparse.SUPPRESS,
         help="Send one fixed public demo GET or POST and show response metadata",
+    )
+    modes.add_argument(
+        "--read-response",
+        action="append",
+        type=file_path,
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Inspect a saved response snapshot without network access",
+    )
+    modes.add_argument(
+        "--compare-responses",
+        action="append",
+        nargs=2,
+        type=file_path,
+        metavar=("BEFORE", "AFTER"),
+        default=argparse.SUPPRESS,
+        help="Compare two saved response snapshots without network access",
     )
     parser.add_argument(
         "--param",
@@ -852,6 +890,22 @@ def main(argv=None):
     if request is not None and len(request) != 1:
         parser.usage_error("--request may be specified only once")
     operation = request[0] if request is not None else None
+    read_response = args.get("read_response", ())
+    compare_responses = args.get("compare_responses", ())
+    if len(read_response) > 1 or len(compare_responses) > 1:
+        parser.usage_error("Specify the snapshot analysis option only once")
+    if (read_response or compare_responses) and {
+        "param",
+        "json",
+        "save_response",
+        "limit",
+        "offset",
+        "export_json",
+        "inspect",
+    } & args.keys():
+        parser.usage_error(
+            "Snapshot analysis cannot be combined with request or PokéAPI options"
+        )
     snapshots = args.get("save_response", ())
     if len(snapshots) > 1:
         parser.usage_error("--save-response may be specified only once")
@@ -896,6 +950,9 @@ def main(argv=None):
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
     if openapi is not None:
         return run_openapi(openapi)
+    if read_response or compare_responses:
+        paths = read_response or compare_responses[0]
+        return run_snapshot_analysis(paths)
     if operation is not None:
         return run_request(
             operation,
