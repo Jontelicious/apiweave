@@ -129,7 +129,7 @@ class RequestModeTests(unittest.TestCase):
         status, stdout, stderr = run_cli("--help")
         self.assertEqual((status, stderr), (0, ""))
         for text in (
-            "v0.8.0",
+            "v0.9.0",
             "jsonplaceholder-post",
             "postman-echo",
             "postman-echo-post",
@@ -450,7 +450,7 @@ class RequestModeTests(unittest.TestCase):
                     json.loads(snapshot),
                     {
                         "schema": "apiweave-response-v1",
-                        "apiweave_version": "0.8.0",
+                        "apiweave_version": "0.9.0",
                         "operation": operation,
                         "metadata": {
                             "source": "HTTP",
@@ -964,6 +964,320 @@ class SnapshotAnalysisTests(unittest.TestCase):
             stdout.endswith("Report truncated at 256 KiB; results are incomplete.\n")
         )
         self.assertLessEqual(len(stdout.encode()), 256 * 1024)
+
+
+class OpenApiFilterTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.spec = Path(directory.name) / "spec.json"
+        for name in ("HTTPSConnection", "request_tls_context", "requests.Session"):
+            patcher = patch(
+                f"apiweave.{name}", side_effect=AssertionError("Unexpected network")
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def write(self, paths):
+        document = {
+            "openapi": "3.1.0",
+            "info": {"title": "Filter fixture", "version": "1"},
+            "servers": [{"url": "https://example.invalid/"}],
+            "paths": paths,
+        }
+        self.spec.write_text(json.dumps(document), encoding="utf-8")
+
+    def fixture(self, extra=()):
+        paths = {
+            "/pets": {
+                "get": {"summary": "List pets"},
+                "post": {"summary": "Create pet"},
+            },
+            "/pets/{id}": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }
+                ],
+                "get": {
+                    "summary": "Show pet",
+                    "parameters": [
+                        {"name": "id", "in": "path", "schema": {"type": "string"}}
+                    ],
+                },
+                "delete": {"summary": "Delete pet"},
+            },
+            "/statuses": {
+                "query": {"summary": "Query statuses"},
+                "additionalOperations": {
+                    "PROPFIND": {"summary": "Find properties"},
+                    "QUERY": {"summary": "Custom query"},
+                },
+            },
+            "/esc\x1b": {"get": {"summary": "Escaped"}},
+        }
+        for path, item in extra:
+            paths[path] = item
+        return paths
+
+    def test_help_lists_openapi_filters(self):
+        status, stdout, _ = run_cli("--help")
+        self.assertEqual(status, 0)
+        self.assertIn("--openapi-method METHOD", stdout)
+        self.assertIn("--openapi-path PATH", stdout)
+        self.assertIn("v0.9.0", stdout)
+
+    def test_unfiltered_report_is_unchanged(self):
+        self.write(self.fixture())
+        status, stdout, stderr = run_cli("--openapi", str(self.spec))
+        self.assertEqual(status, 0)
+        self.assertNotIn("[ERROR]", stderr)
+        self.assertIn("Operations: 8\n", stdout)
+        for line in (
+            "GET /pets  List pets",
+            "POST /pets  Create pet",
+            "GET /pets/{id}  Show pet",
+            "DELETE /pets/{id}  Delete pet",
+            "QUERY /statuses  Query statuses",
+            "PROPFIND /statuses  Find properties",
+            "QUERY /statuses  Custom query",
+            "GET /esc\\x1b  Escaped",
+        ):
+            self.assertIn(line, stdout.splitlines())
+        self.assertNotIn("match the given filters", stdout)
+        self.assertNotIn("No matching operations.", stdout)
+        self.assertIn("Documented behavior only. No requests sent.", stdout)
+
+    def test_reference_only_path_item_unfiltered_and_skipped_when_filtered(self):
+        self.write(
+            self.fixture(extra=[("/only-ref", {"$ref": "#/components/pathItems/P"})])
+        )
+        status, stdout, _ = run_cli("--openapi", str(self.spec))
+        self.assertEqual(status, 0)
+        self.assertIn("Operations: 8\n", stdout)
+        self.assertIn("/only-ref  ref #/components/pathItems/P", stdout.splitlines())
+
+        status, stdout, _ = run_cli(
+            "--openapi", str(self.spec), "--openapi-method", "GET"
+        )
+        self.assertEqual(status, 0)
+        self.assertNotIn("/only-ref", stdout)
+
+    def test_method_filter_matches_standard_methods_in_any_case(self):
+        self.write(self.fixture())
+        for method in ("GET", "get", "Get"):
+            with self.subTest(method=method):
+                status, stdout, _ = run_cli(
+                    "--openapi", str(self.spec), "--openapi-method", method
+                )
+                self.assertEqual(status, 0)
+                self.assertIn(
+                    "Operations: 3 of 8 match the given filters.", stdout.splitlines()
+                )
+                lines = stdout.splitlines()
+                self.assertIn("GET /pets  List pets", lines)
+                self.assertIn("GET /pets/{id}  Show pet", lines)
+                self.assertIn("GET /esc\\x1b  Escaped", lines)
+                for absent in ("Create pet", "Delete pet", "Query statuses"):
+                    self.assertNotIn(absent, stdout)
+
+    def test_custom_method_names_match_case_sensitively(self):
+        self.write(self.fixture())
+        status, stdout, _ = run_cli(
+            "--openapi", str(self.spec), "--openapi-method", "PROPFIND"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "Operations: 1 of 8 match the given filters.", stdout.splitlines()
+        )
+        self.assertIn("PROPFIND /statuses  Find properties", stdout.splitlines())
+        self.assertNotIn("Query statuses", stdout)
+
+        status, stdout, _ = run_cli(
+            "--openapi", str(self.spec), "--openapi-method", "propfind"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "Operations: 0 of 8 match the given filters.", stdout.splitlines()
+        )
+        self.assertIn("No matching operations.", stdout.splitlines())
+        self.assertNotIn("Find properties", stdout)
+
+    def test_query_collision_matches_standard_and_custom(self):
+        self.write(self.fixture())
+        for method in ("query", "QUERY"):
+            with self.subTest(method=method):
+                status, stdout, _ = run_cli(
+                    "--openapi", str(self.spec), "--openapi-method", method
+                )
+                self.assertEqual(status, 0)
+                self.assertIn(
+                    "Operations: 2 of 8 match the given filters.", stdout.splitlines()
+                )
+                self.assertIn("QUERY /statuses  Query statuses", stdout.splitlines())
+                self.assertIn("QUERY /statuses  Custom query", stdout.splitlines())
+
+    def test_path_filter_matches_exactly(self):
+        self.write(self.fixture())
+        status, stdout, _ = run_cli(
+            "--openapi", str(self.spec), "--openapi-path", "/pets"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "Operations: 2 of 8 match the given filters.", stdout.splitlines()
+        )
+        self.assertIn("GET /pets  List pets", stdout.splitlines())
+        self.assertNotIn("/pets/{id}", stdout)
+        self.assertNotIn("/statuses", stdout)
+
+        status, stdout, _ = run_cli(
+            "--openapi", str(self.spec), "--openapi-path", "/pet"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "Operations: 0 of 8 match the given filters.", stdout.splitlines()
+        )
+        self.assertIn("No matching operations.", stdout.splitlines())
+        self.assertNotIn("List pets", stdout)
+
+    def test_combined_filters_and_path_metadata_selection(self):
+        self.write(self.fixture())
+        status, stdout, _ = run_cli(
+            "--openapi",
+            str(self.spec),
+            "--openapi-method",
+            "GET",
+            "--openapi-path",
+            "/pets/{id}",
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "Operations: 1 of 8 match the given filters.", stdout.splitlines()
+        )
+        lines = stdout.splitlines()
+        self.assertIn("GET /pets/{id}  Show pet", lines)
+        self.assertIn("  Path-level parameter: id (path, string, required)", lines)
+        self.assertIn(" [overrides path-level parameter]", stdout)
+        for absent in (
+            "List pets",
+            "Create pet",
+            "Delete pet",
+            "Query statuses",
+            "Find properties",
+        ):
+            self.assertNotIn(absent, stdout)
+
+        status, stdout, _ = run_cli(
+            "--openapi",
+            str(self.spec),
+            "--openapi-method",
+            "POST",
+            "--openapi-path",
+            "/pets/{id}",
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "Operations: 0 of 8 match the given filters.", stdout.splitlines()
+        )
+        self.assertIn("No matching operations.", stdout.splitlines())
+        for absent in ("Show pet", "Shared parameters", "Create pet"):
+            self.assertNotIn(absent, stdout)
+
+    def test_filter_value_with_control_character_stays_escaped(self):
+        self.write(self.fixture())
+        status, stdout, _ = run_cli(
+            "--openapi", str(self.spec), "--openapi-path", "/esc\x1b"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "Operations: 1 of 8 match the given filters.", stdout.splitlines()
+        )
+        self.assertIn("GET /esc\\x1b  Escaped", stdout.splitlines())
+        self.assertNotIn("\x1b", stdout)
+
+    def test_invalid_filter_arguments_are_rejected_before_file_access(self):
+        spec = str(self.spec)  # never written; a read attempt would fail visibly
+        for args, message in (
+            (("--openapi-method", "GET"), "require --openapi"),
+            (("--openapi-path", "/pets"), "require --openapi"),
+            (
+                ("--request", "postman-echo", "--openapi-path", "/pets"),
+                "require --openapi",
+            ),
+            (
+                ("--read-response", "snapshot.json", "--openapi-method", "GET"),
+                "require --openapi",
+            ),
+            (
+                (
+                    "--openapi",
+                    spec,
+                    "--openapi-method",
+                    "GET",
+                    "--openapi-method",
+                    "POST",
+                ),
+                "only once",
+            ),
+            (
+                (
+                    "--openapi",
+                    spec,
+                    "--openapi-path",
+                    "/pets",
+                    "--openapi-path",
+                    "/pets/{id}",
+                ),
+                "only once",
+            ),
+            (("--openapi", spec, "--openapi-method", ""), "--openapi-method must be"),
+            (
+                ("--openapi", spec, "--openapi-method", "G ET"),
+                "--openapi-method must be",
+            ),
+            (
+                ("--openapi", spec, "--openapi-method", "1GET"),
+                "--openapi-method must be",
+            ),
+            (
+                ("--openapi", spec, "--openapi-method", "méthode"),
+                "--openapi-method must be",
+            ),
+            (("--openapi", spec, "--openapi-path", "pets"), "--openapi-path must be"),
+            (("--openapi", spec, "--openapi-path", ""), "--openapi-path must be"),
+            (
+                ("--openapi", spec, "--openapi-method", "GET", "--limit", "1"),
+                "--limit",
+            ),
+        ):
+            with self.subTest(args=args):
+                status, stdout, stderr = run_cli(*args)
+                self.assertEqual((status, stdout), (2, ""))
+                self.assertIn("error:", stderr)
+                self.assertIn(message, stderr)
+                self.assertNotIn("Could not inspect", stderr)
+        self.assertFalse(self.spec.exists())
+
+    def test_truncated_report_keeps_counts_notice_footer_and_bounds(self):
+        self.write(self.fixture())
+        with patch("openapi_reader.MAX_REPORT_BYTES", 400):
+            status, stdout, _ = run_cli(
+                "--openapi", str(self.spec), "--openapi-method", "GET"
+            )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "Operations: 3 of 8 match the given filters.", stdout.splitlines()
+        )
+        self.assertIn(
+            "Report truncated at the 256 KiB overview limit.", stdout.splitlines()
+        )
+        self.assertTrue(
+            stdout.endswith("Documented behavior only. No requests sent.\n")
+        )
+        self.assertLessEqual(len(stdout.encode("utf-8")), 400)
 
 
 class ExistingModeTests(unittest.TestCase):

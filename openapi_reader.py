@@ -21,6 +21,7 @@ HTTP_METHODS = {
     "trace",
     "query",
 }
+HTTP_METHODS_UPPER = {method.upper() for method in HTTP_METHODS}
 
 
 class OpenAPIError(ValueError):
@@ -243,8 +244,37 @@ def operations(item):
         yield method, object_value(value, "operation")
 
 
-def describe_paths(paths):
+def method_matches(method, wanted):
+    """Standard methods match in any case; custom names match exactly."""
+    if wanted.upper() in HTTP_METHODS_UPPER:
+        return method.upper() == wanted.upper()
+    return method == wanted
+
+
+def count_operations(paths, method=None, path_filter=None):
+    total = matched = 0
+    for documented_path, item in path_items(paths):
+        for name, _ in operations(item):
+            total += 1
+            if (path_filter is None or documented_path == path_filter) and (
+                method is None or method_matches(name, method)
+            ):
+                matched += 1
+    return total, matched
+
+
+def describe_paths(paths, method=None, path_filter=None):
     for path, item in path_items(paths):
+        if path_filter is not None and path != path_filter:
+            continue
+        matching = [
+            (name, operation)
+            for name, operation in operations(item)
+            if method is None or method_matches(name, method)
+        ]
+        # Skip path-level metadata when the filters select none of its operations.
+        if method is not None and not matching:
+            continue
         path = text(path, "path")
         yield from (f"\n{path}  Path server: {server}" for server in servers(item))
         ref = reference(item)
@@ -257,9 +287,9 @@ def describe_paths(paths):
             if key is not None:
                 shared_parameters.add(key)
             yield f"  Path-level parameter: {label}"
-        for method, operation in operations(item):
+        for name, operation in matching:
             summary = text(operation.get("summary", ""), "operation summary")
-            heading = f"\n{text(method, 'HTTP method')} {path}"
+            heading = f"\n{text(name, 'HTTP method')} {path}"
             yield f"{heading}  {summary}" if summary else heading
             yield from operation_lines(operation, shared_parameters)
 
@@ -295,31 +325,36 @@ def component_lines(components):
         yield detail(text(kind, "component group"), ", ".join(names) or "(empty)")
 
 
-def report_lines(document):
+def report_lines(document, method=None, path_filter=None):
     info = object_value(document.get("info"), "info")
     title = text(info.get("title"), "info.title")
     api_version = text(info.get("version"), "info.version")
     spec_version = text(document["openapi"], "openapi")
     paths = object_value(document.get("paths", {}), "paths")
-    count = sum(1 for _, item in path_items(paths) for _ in operations(item))
+    total, matched = count_operations(paths, method, path_filter)
     yield f"{title} | API version {api_version} | OpenAPI {spec_version}"
-    yield f"Operations: {count}"
+    if method is None and path_filter is None:
+        yield f"Operations: {total}"
+    else:
+        yield f"Operations: {matched} of {total} match the given filters."
+        if not matched:
+            yield "No matching operations."
     yield from (f"Declared server: {server}" for server in servers(document))
     if not document.get("servers"):
         yield "No servers declared."
     if "security" in document:
         yield f"Default security: {security_label(document['security'])}"
-    yield from describe_paths(paths)
+    yield from describe_paths(paths, method, path_filter)
     components = object_value(document.get("components", {}), "components")
     if components:
         yield "\nComponents:"
         yield from component_lines(components)
 
 
-def inspect_openapi(path):
+def inspect_openapi(path, method=None, path_filter=None):
     footer = "\n\nDocumented behavior only. No requests sent."
     overview = bounded_join(
-        report_lines(load_openapi(path)),
+        report_lines(load_openapi(path), method, path_filter),
         "\n",
         limit=MAX_REPORT_BYTES - len(footer) - 1,
         notice="\nReport truncated at the 256 KiB overview limit.",

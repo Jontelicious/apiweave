@@ -1,4 +1,4 @@
-# APIWeave v0.8.0
+# APIWeave v0.9.0
 
 APIWeave is a lightweight Python terminal tool for inspecting API documentation
 and working with API responses. It reads local OpenAPI documents offline,
@@ -42,6 +42,9 @@ python apiweave.py --export-json result.json
 python apiweave.py --request jsonplaceholder-post
 python apiweave.py --request postman-echo
 python apiweave.py --openapi petstore.json
+python apiweave.py --openapi petstore.json --openapi-method GET
+python apiweave.py --openapi petstore.json --openapi-path /pet/findByStatus
+python apiweave.py --openapi petstore.json --openapi-method GET --openapi-path /pet/findByStatus
 python apiweave.py --help
 ```
 
@@ -61,10 +64,31 @@ python apiweave.py --help
 - `--read-response FILE`: inspect a saved response snapshot offline.
 - `--compare-responses BEFORE AFTER`: compare two saved response snapshots offline.
 - `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network access.
+- `--openapi-method METHOD`: with `--openapi`, show only operations with this
+  method. Standard methods match in any case; custom `additionalOperations`
+  names match exactly. The value must be an ASCII letter followed by at most
+  31 ASCII letters, digits, or `!#$&^_.+-` characters.
+- `--openapi-path PATH`: with `--openapi`, show only operations whose
+  documented path equals `PATH` exactly. The value must start with `/`.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
 
 PokéAPI is the default. `--request` and `--openapi` are mutually exclusive.
 Neither accepts `--limit`, `--offset`, `--export-json`, or `--inspect`.
+
+`--openapi-method` and `--openapi-path` require `--openapi` and are rejected in
+every other mode. Using both filters selects the operations that match both
+(AND). Filtered reports keep the document header, servers, security lines and
+component index, and start with `Operations: <matching> of <total> match the
+given filters.`; the counts are computed before the report and never depend on
+report truncation. When nothing matches, the report says
+`No matching operations.` and the command still exits `0`. Filtering happens
+before display escaping and truncation, so a path must equal the original
+documented string, including template placeholders such as `/pet/{petId}`; no
+patterns or wildcards are applied. A standard method name such as `QUERY` also
+matches a custom `additionalOperations` entry spelled `QUERY`, while custom
+names beyond the nine standard methods are case-sensitive. Filter values are
+never echoed in error messages. Invalid or repeated filter arguments exit `2`
+before the document is read.
 
 The program uses a Lavender accent on true-colour terminals. Set `NO_COLOR=1` to
 disable colour manually. Redirected streams are plain text. The banner and
@@ -86,7 +110,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v0.8.0 / API interaction toolkit          | o
+  o | APIWeave v0.9.0 / API interaction toolkit          | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -296,6 +320,9 @@ Save an OpenAPI document as a local JSON file, then run:
 
 ```bash
 python apiweave.py --openapi petstore.json
+python apiweave.py --openapi petstore.json --openapi-method GET
+python apiweave.py --openapi petstore.json --openapi-path /pet/findByStatus
+python apiweave.py --openapi petstore.json --openapi-method GET --openapi-path /pet/findByStatus
 ```
 
 `--openapi FILE` accepts OpenAPI 3.x JSON documents up to 10 MiB.
@@ -308,6 +335,12 @@ Large detail groups and overviews over 256 KiB (before terminal encoding)
 are truncated. Details beyond the limits may be skipped, but the count still
 covers all inline operations under `paths`. Characters the terminal cannot
 encode are escaped.
+
+With `--openapi-method` or `--openapi-path`, only matching operations appear.
+A path is shown only when at least one of its operations matches, and then
+with its servers, reference label and shared parameters. The matching and
+total operation counts appear before any truncation. See the filter rules in
+the usage section above.
 
 OpenAPI 3.0 documents must include a `paths` object. References appear as labels:
 APIWeave does not expand local or external references, validate full schemas,

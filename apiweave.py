@@ -71,7 +71,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION} / API interaction toolkit          | o
@@ -480,9 +480,9 @@ def file_path(value):
     return Path(value)
 
 
-def run_openapi(path):
+def run_openapi(path, method=None, path_filter=None):
     try:
-        overview = inspect_openapi(path)
+        overview = inspect_openapi(path, method, path_filter)
     except (OSError, OpenAPIError) as error:
         message = error.strerror if isinstance(error, OSError) else str(error)
         report("[ERROR]", f"Could not inspect {str(path)!a}: {message}", RED)
@@ -813,6 +813,20 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Inspect a local OpenAPI 3.x JSON document without network access",
     )
+    parser.add_argument(
+        "--openapi-method",
+        action="append",
+        metavar="METHOD",
+        default=argparse.SUPPRESS,
+        help="Show only operations with this method (requires --openapi)",
+    )
+    parser.add_argument(
+        "--openapi-path",
+        action="append",
+        metavar="PATH",
+        default=argparse.SUPPRESS,
+        help="Show only operations on this exact path (requires --openapi)",
+    )
     modes.add_argument(
         "--request",
         choices=REQUEST_OPERATIONS,
@@ -886,6 +900,26 @@ def main(argv=None):
     )
     args = vars(parser.parse_args(argv))
     openapi = args.get("openapi")
+    openapi_methods = args.get("openapi_method", ())
+    openapi_paths = args.get("openapi_path", ())
+    if (openapi_methods or openapi_paths) and openapi is None:
+        parser.usage_error("--openapi-method and --openapi-path require --openapi")
+    if len(openapi_methods) > 1 or len(openapi_paths) > 1:
+        parser.usage_error("Specify each OpenAPI filter only once")
+    openapi_method, openapi_path = None, None
+    if openapi_methods:
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9!#$&^_.+-]{0,31}", openapi_methods[0]):
+            parser.usage_error(
+                "--openapi-method must be an ASCII letter followed by at most 31 "
+                "ASCII letters, digits, or !#$&^_.+- characters"
+            )
+        openapi_method = openapi_methods[0]
+    if openapi_paths:
+        if not openapi_paths[0].startswith("/"):
+            parser.usage_error(
+                "--openapi-path must be a documented path starting with '/'"
+            )
+        openapi_path = openapi_paths[0]
     request = args.get("request")
     if request is not None and len(request) != 1:
         parser.usage_error("--request may be specified only once")
@@ -949,7 +983,7 @@ def main(argv=None):
             parser.usage_error(str(error))
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
     if openapi is not None:
-        return run_openapi(openapi)
+        return run_openapi(openapi, openapi_method, openapi_path)
     if read_response or compare_responses:
         paths = read_response or compare_responses[0]
         return run_snapshot_analysis(paths)
