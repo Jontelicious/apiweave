@@ -82,7 +82,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION:<40} | o
@@ -901,10 +901,11 @@ def main(argv=None):
         "snapshots, send a demo request, or follow the PokéAPI chain.",
         epilog=(
             "Examples:\n"
-            "  python apiweave.py --metadata headers examples/headers.txt\n"
-            "  python apiweave.py --html examples/page.html --tables\n"
-            "  python apiweave.py --openapi examples/openapi.json --openapi-method GET\n"
-            "  python apiweave.py --limit 2  # Network-active PokéAPI workflow"
+            "  apiweave --metadata headers examples/headers.txt\n"
+            "  apiweave --html examples/page.html --tables\n"
+            "  apiweave --openapi examples/openapi.json --openapi-method GET\n"
+            "  apiweave --limit 2  # Network-active PokéAPI workflow\n"
+            "From the checkout, use python apiweave.py in place of apiweave."
         ),
         formatter_class=HelpFormatter,
         exit_on_error=False,

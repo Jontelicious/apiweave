@@ -1,4 +1,4 @@
-# APIWeave v1.5.0
+# APIWeave v1.6.0
 
 **API & Web Data Inspection Toolkit**
 
@@ -20,7 +20,8 @@ evolution family.
 - Offline HTML inspection and structured extraction with JSON and CSV export.
 - Offline website metadata inspection for `robots.txt`, `security.txt`,
   `llms.txt`, XML sitemaps and sitemap indexes, and HTTP response header captures.
-- Two direct runtime dependencies: `requests` and `beautifulsoup4`.
+- Four direct runtime dependencies: `requests`, `beautifulsoup4`, `urllib3`,
+  and `soupsieve`.
 
 ## Assignment and status
 
@@ -49,7 +50,65 @@ pip install -r requirements.txt
 
 In a new shell, run `source .venv/bin/activate` again from the repository directory.
 
+### Install the terminal command
+
+The setup above remains the coursework-compatible way to run `python apiweave.py`.
+To install the command, create and activate a virtual environment as above.
+From the verified private checkout, run this instead of installing `requirements.txt`:
+
+```bash
+python -m pip install .
+apiweave --version
+apiweave --help
+```
+
+For development, use `python -m pip install -e .` instead. Source changes are
+then available through the installed command; reinstall after changing package
+metadata, dependencies, or entry points.
+
+Alternatively, build a wheel from the checkout and install that local artifact
+in a separate virtual environment:
+
+```bash
+python -m pip wheel --no-deps --wheel-dir dist .
+python -m pip install ./dist/apiweave-1.6.0-py3-none-any.whl
+```
+
+With pipx already installed and its executable directory on PATH, use
+`pipx install .` from the checkout or
+`pipx install ./dist/apiweave-1.6.0-py3-none-any.whl` for the local wheel.
+This creates an isolated environment without installing into system Python or
+requiring virtual environment activation. Check the selected interpreter
+if sitemap inspection is needed: pipx does not change the linked Expat version.
+
+The installed command can be run from any working directory. Relative input and
+output paths are interpreted relative to that directory, not the checkout.
+The example files in this README live in the checkout, not in the installed
+wheel. Run the examples there or copy the example files to your working directory.
+
+### Upgrade or remove
+
+After updating and verifying the private checkout, run
+`python -m pip install --upgrade .` in the installation environment, or repeat
+`python -m pip install -e .` for an editable installation. For a wheel install,
+pass the path to the new verified wheel to `python -m pip install --upgrade`.
+
+For a pipx-managed installation, reinstall from the updated local checkout or
+new local wheel using `pipx install --force .` or
+`pipx install --force /path/to/new-wheel.whl`. Check `pipx list` first to
+confirm that APIWeave is the intended existing installation. Do not fetch
+APIWeave by name from a public package index; it is not published there.
+
+Remove an installed package with `python -m pip uninstall apiweave` in its
+virtual environment, or `pipx uninstall apiweave` for pipx. Uninstalling does not
+remove your exports or the PokéAPI cache at `$XDG_CACHE_HOME/apiweave` when
+XDG_CACHE_HOME is absolute, or `~/.cache/apiweave` otherwise.
+
 ## Usage
+
+The examples below use direct script invocation from the checkout. After
+installation, replace `python apiweave.py` with `apiweave`. With no arguments,
+either invocation runs the network-active PokéAPI workflow.
 
 ```bash
 python apiweave.py
@@ -105,7 +164,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.5.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.6.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -177,7 +236,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.5.0                                    | o
+  o | APIWeave v1.6.0                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
@@ -700,7 +759,9 @@ response fails validation, APIWeave fetches a fresh copy.
 
 ## Architecture
 
-APIWeave is a single-command terminal application with no packaging layer:
+APIWeave is a single-command terminal application with five flat modules.
+`pyproject.toml` defines the setuptools build and `apiweave` console entry point;
+`apiweave.VERSION` supplies the distribution and application version:
 
 - `apiweave.py` — CLI entry point: argument validation, the PokéAPI workflow,
   fixed demo requests, snapshot export, and terminal rendering.
@@ -734,8 +795,14 @@ ruff check .
 ruff format --check .
 ```
 
-The application's direct runtime dependencies are pinned in `requirements.txt`.
-The virtual environment, Ruff, and the test suite are not needed to run APIWeave.
+The direct runtime dependencies are declared in `requirements.txt`, with pinned
+Requests and Beautiful Soup versions and compatible urllib3 and Soup Sieve ranges.
+Setuptools reads the same file for distribution metadata using its beta dynamic
+file directive. Keep it to PEP 508 requirements (and comments); if pip-only
+options or directives are needed for coursework, switch to static project
+dependencies and verify consistency between both files.
+Setuptools is a build-time dependency; Ruff and the test suite are not needed
+at runtime. Use an isolated environment for installation.
 
 ## Python compatibility
 
@@ -749,7 +816,13 @@ The virtual environment, Ruff, and the test suite are not needed to run APIWeave
   (`MINT_V140_VERIFICATION=PASS_WITH_LIMITATION`). AW140-L01: sitemap inspection
   requires Expat 2.7.2 or newer. Evidence: `APIWeave-v140-Mint-5jP9GB.log`,
   SHA-256 `826e4aa0d36597ece2da66c2ffcd02840e5aeff48502af226cf153ae6c4e82ac`.
-  v1.5.0 Mint verification is pending.
+- AgentVM: v1.5.0 verified on CPython 3.14.10 with Expat 2.9.0 and 105 passing
+  tests.
+- Linux Mint: v1.5.0 verified on CPython 3.12.3 with Expat 2.6.1, 102 passing
+  tests and three expected skips (`MINT_V150_VERIFICATION=PASS_WITH_LIMITATION`).
+  AW140-L01 remains applicable; AW150-F01 was closed. Evidence:
+  `APIWeave-v150-Mint-7YZAFS.log`, SHA-256
+  `0dd74a9d4e820c3a26a3abf75f793ea2391a0c4b94bcd4c60d6714f8905306e1`.
 - Python 3.10 is the intended minimum. Compatibility with 3.10 and 3.11 has
   not been verified for this release.
 

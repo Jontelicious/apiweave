@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=66.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apiweave"
+description = "API & Web Data Inspection Toolkit"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version", "dependencies"]
+
+[project.scripts]
+apiweave = "apiweave:main"
+
+[tool.setuptools]
+py-modules = [
+    "apiweave",
+    "html_reader",
+    "metadata_reader",
+    "openapi_reader",
+    "response_snapshot",
+]
+
+[tool.setuptools.dynamic]
+version = {attr = "apiweave.VERSION"}
+# shortcut: PEP 508 only; use static project dependencies if coursework needs pip-only directives.
+dependencies = {file = ["requirements.txt"]}

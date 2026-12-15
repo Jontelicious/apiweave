@@ -153,8 +153,9 @@ class RequestModeTests(unittest.TestCase):
             "OpenAPI filters:",
             "Demo request options:",
             "PokéAPI options:",
-            "python apiweave.py --metadata headers examples/headers.txt",
-            "python apiweave.py --limit 2  # Network-active PokéAPI workflow",
+            "apiweave --metadata headers examples/headers.txt",
+            "apiweave --limit 2  # Network-active PokéAPI workflow",
+            "From the checkout, use python apiweave.py in place of apiweave.",
             "network-active PokéAPI workflow",
         ):
             self.assertIn(text, stdout)
@@ -1969,7 +1970,7 @@ class HtmlExtractionTests(unittest.TestCase):
         self.assertEqual(run_cli("--h"), (status, stdout, stderr))
         for flag in ("--select SELECTOR", "--attr ATTRIBUTE", "--tables"):
             self.assertIn(flag, stdout)
-        self.assertEqual(run_cli("--v"), (0, "APIWeave 1.5.0\n", ""))
+        self.assertEqual(run_cli("--v"), run_cli("--version"))
         self.path.write_bytes(b"<title>Example</title>")
         self.assertEqual(run_cli("--ht", str(self.path)), self.extract())
         for flag in ("--s", "--sa", "--save-response"):
