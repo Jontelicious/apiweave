@@ -4,7 +4,9 @@ import re
 import warnings
 from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
 from collections import Counter, defaultdict
+from copy import copy
 
+import soupsieve
 from bs4 import BeautifulSoup, ParserRejectedMarkup, Tag, UnusualUsageWarning
 
 from openapi_reader import MAX_BYTES, MAX_REPORT_BYTES, bounded_join, read_local_bytes
@@ -13,6 +15,9 @@ from openapi_reader import text as safe_text
 HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 FIELDS = ("input", "select", "textarea", "button")
 CONTROL_CONTENTS = (*FIELDS, "option", "datalist", "output")
+TABLE_TEXT_SKIP = (*CONTROL_CONTENTS, "table")
+# shortcut: cap ancestor walks during copying; use a linear copy for deeper trees.
+MAX_SELECTOR_DEPTH = 256
 SEMANTIC_ELEMENTS = ("header", "nav", "main", "section", "article", "aside", "footer")
 COUNTED_TAGS = {
     "meta",
@@ -159,7 +164,6 @@ def report_text(tag, skip=CONTROL_CONTENTS):
 
 
 def table_lines(tables):
-    skip = (*CONTROL_CONTENTS, "table")
     for index, table in enumerate(tables, 1):
         rows = list(table_rows(table))
         max_cells = max(
@@ -167,13 +171,15 @@ def table_lines(tables):
             default=0,
         )
         caption = table.find("caption", recursive=False)
-        caption_text = report_text(caption, skip) if caption is not None else None
+        caption_text = (
+            report_text(caption, TABLE_TEXT_SKIP) if caption is not None else None
+        )
         yield (
             f"  Table {index}: {len(rows)} rows | max {max_cells} cells per row | "
             f"caption: {display(caption_text)}"
         )
         headers = (
-            display(report_text(cell, skip))
+            display(report_text(cell, TABLE_TEXT_SKIP))
             for row in rows
             for cell in row.find_all("th", recursive=False)
         )
@@ -261,4 +267,144 @@ def inspect_html(path):
         )
     except RecursionError:
         raise HTMLReaderError("HTML is nested too deeply.") from None
+    return overview + footer
+
+
+def compile_selector(value):
+    if len(value) > 1024:
+        raise HTMLReaderError("--select must be at most 1024 characters.")
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", category=FutureWarning, module=r"soupsieve\."
+            )
+            return soupsieve.compile(value)
+    except (
+        soupsieve.SelectorSyntaxError,
+        NotImplementedError,
+        ValueError,
+        RecursionError,
+    ):
+        raise HTMLReaderError(
+            "--select requires a valid, supported CSS selector."
+        ) from None
+
+
+def without_controls(soup):
+    """Copy the parsed tree without giving selectors access to control subtrees."""
+    tree = soup.copy_self()
+    parent, parent_copy = soup, tree
+    depth = 0
+    for node in report_nodes(soup):
+        while node.parent is not parent:
+            parent, parent_copy = parent.parent, parent_copy.parent
+            depth -= 1
+        if isinstance(node, Tag):
+            if node.name in CONTROL_CONTENTS:
+                continue
+            if depth >= MAX_SELECTOR_DEPTH:
+                raise HTMLReaderError(
+                    f"CSS selector extraction supports at most "
+                    f"{MAX_SELECTOR_DEPTH} nested elements."
+                )
+            tag = node.copy_self()
+            parent_copy.append(tag)
+            parent, parent_copy = node, tag
+            depth += 1
+        else:
+            parent_copy.append(copy(node))
+    return tree
+
+
+def selection_records(soup, selector, attribute):
+    for tag in selector.iselect(without_controls(soup)):
+        value = report_text(tag) if attribute is None else tag.get(attribute)
+        yield {"tag": tag.name, "value": value}
+
+
+def cell_records(row):
+    for cell in row.children:
+        if isinstance(cell, Tag) and cell.name in ("th", "td"):
+            # shortcut: record declared spans; resolve the grid when layout is needed.
+            yield {
+                "tag": cell.name,
+                "text": report_text(cell, TABLE_TEXT_SKIP),
+                "colspan": cell.get("colspan"),
+                "rowspan": cell.get("rowspan"),
+            }
+
+
+def extracted_row_lines(row):
+    index = 0
+    for index, cell in enumerate(cell_records(row), 1):
+        label = ", ".join(
+            [cell["tag"]]
+            + [
+                f"{span}: {display(cell[span])}"
+                for span in ("colspan", "rowspan")
+                if cell[span] is not None
+            ]
+        )
+        yield f"    Cell {index} ({label}): {display(cell['text'])}"
+    if not index:
+        yield "    (no cells)"
+
+
+def extracted_table_lines(soup):
+    tables = (
+        node
+        for node in report_nodes(soup)
+        if isinstance(node, Tag) and node.name == "table"
+    )
+    table_index = 0
+    for table_index, table in enumerate(tables, 1):
+        caption = table.find("caption", recursive=False)
+        caption_text = (
+            report_text(caption, TABLE_TEXT_SKIP) if caption is not None else None
+        )
+        yield f"Table {table_index} | caption: {display(caption_text)}"
+        row_index = 0
+        for row_index, row in enumerate(table_rows(table), 1):
+            yield f"  Row {row_index}:"
+            yield from extracted_row_lines(row)
+        if not row_index:
+            yield "  (no rows)"
+    if not table_index:
+        yield "No tables found."
+
+
+def extraction_lines(soup, selector, attribute):
+    if soup.contains_replacement_characters:
+        yield "Decoding warning: some bytes were replaced with U+FFFD."
+    if selector is None:
+        yield "Source rows and cells; declared spans are not expanded."
+        yield from extracted_table_lines(soup)
+        return
+    if attribute is not None:
+        yield f"Attribute: {display(attribute)}"
+    index = 0
+    for index, record in enumerate(selection_records(soup, selector, attribute), 1):
+        tag, value = display(record["tag"]), record["value"]
+        if attribute is not None and not value:
+            state = "missing" if value is None else "empty"
+            yield f"{index}. {tag} ({state} attribute)"
+        else:
+            yield f"{index}. {tag}: {display(value)}"
+    if not index:
+        yield "No matching elements."
+
+
+def extract_html(path, *, selector=None, attribute=None):
+    footer = "\n\nNo requests sent."
+    try:
+        overview = bounded_join(
+            extraction_lines(load_html(path), selector, attribute),
+            "\n",
+            limit=MAX_REPORT_BYTES - len(footer) - 1,
+            notice="Report truncated at 256 KiB; results are incomplete.",
+        )
+    except RecursionError:
+        raise HTMLReaderError(
+            "HTML or selector matching is nested too deeply."
+        ) from None
     return overview + footer

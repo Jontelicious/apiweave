@@ -1,4 +1,4 @@
-# APIWeave v1.1.0
+# APIWeave v1.2.0
 
 **API & Web Data Inspection Toolkit**
 
@@ -16,7 +16,7 @@ demonstrates a live request chain by displaying a Pokémon's evolution family.
   filtering.
 - Offline inspection and comparison of `apiweave-response-v1` response
   snapshots, including snapshots from earlier APIWeave versions.
-- Offline inspection of local HTML documents.
+- Offline inspection and structured extraction from local HTML documents.
 - Two direct runtime dependencies: `requests` and `beautifulsoup4`.
 
 ## Assignment and status
@@ -86,9 +86,12 @@ python apiweave.py --help
   31 ASCII letters, digits, or `!#$&^_.+-` characters.
 - `--openapi-path PATH`: with `--openapi`, show only operations whose
   documented path equals `PATH` exactly. The value must start with `/`.
-- `--html FILE`: inspect one local HTML document offline. Standalone mode.
+- `--html FILE`: inspect one local HTML document offline.
+- `--select SELECTOR`: extract text from CSS matches in the HTML document.
+- `--attr ATTRIBUTE`: with `--select`, extract one named attribute instead of text.
+- `--tables`: extract table rows and cells. Use with `--html` instead of `--select`.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
-- `--version`: print `APIWeave 1.1.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.2.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -159,7 +162,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.1.0                                    | o
+  o | APIWeave v1.2.0                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
@@ -473,6 +476,40 @@ encoding, with a truncation notice. Inspection does not modify inputs, create
 cache files, send requests, load resources, run scripts, follow links, or
 submit forms.
 
+### Structured HTML extraction
+
+```bash
+python apiweave.py --html examples/page.html --select 'main h2'
+python apiweave.py --html examples/page.html --select 'nav a' --attr href
+python apiweave.py --html examples/page.html --tables
+```
+
+Extraction replaces the overview. `--select` accepts one CSS selector of up
+to 1,024 characters. It reports matches in document order, joining stripped
+text chunks with spaces. `--attr` accepts one HTML attribute name of up to
+128 characters, regardless of case. Attribute values are taken from the
+parsed document; relative URLs stay relative. Missing attributes and empty
+values have distinct labels. No matches is a successful result.
+
+Selectors run on a copy that omits form controls and their descendants, so
+selectors that test children, siblings, or positions see that filtered tree.
+If the filtered tree exceeds 256 nested elements, `--select` exits `1` before
+matching. This depth limit applies only to selector extraction.
+Matching uses Beautiful Soup's parsed HTML and supported CSS selectors;
+it does not use a browser's rendered page and has no execution timeout.
+Invalid selectors and option combinations exit `2` before the file is read.
+Document errors exit `1`.
+
+`--tables` lists direct rows and cells in source order, preserving `th` and
+`td`, empty cells and rows, and differing row lengths. Nested tables have
+their own entries; their text is omitted from containing cells and captions.
+Declared `colspan` and `rowspan` are shown without expanding cells, filling
+gaps, or reconstructing a layout grid. Rows must be direct children of the
+table or of one of its direct `thead`, `tbody`, or `tfoot` groups.
+
+Extraction uses the same local-only behavior and file and report limits as
+inspection. Report truncation is marked and still exits `0`.
+
 ## How the requests depend on each other
 
 1. Request `https://pokeapi.co/api/v2/pokemon-species/` with `limit` and `offset`.
@@ -502,7 +539,7 @@ APIWeave is a single-command terminal application with no packaging layer:
   filtering, and terminal-safe report rendering.
 - `response_snapshot.py` — snapshot validation, structural reading, and
   comparison.
-- `html_reader.py` — offline HTML parsing and bounded terminal reports.
+- `html_reader.py` — offline HTML inspection, extraction, and bounded reports.
 
 The fixed demo operations use Python's standard-library `http.client` with a
 custom streaming response class. The PokéAPI workflow uses the `requests`

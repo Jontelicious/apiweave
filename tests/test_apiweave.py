@@ -16,6 +16,7 @@ import requests
 from bs4 import ParserRejectedMarkup
 
 import apiweave
+import html_reader
 
 
 class Terminal(StringIO):
@@ -1690,6 +1691,293 @@ class HtmlInspectionTests(unittest.TestCase):
         self.assertIn("headings: 100", overview)
         self.assertIn("Report truncated", overview)
         self.assertTrue(overview.endswith("No requests sent.\n"))
+
+
+class HtmlExtractionTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "page.html"
+
+    def extract(self, *args):
+        return run_cli("--html", str(self.path), *args)
+
+    def test_examples_are_offline_and_do_not_modify_the_input(self):
+        example = Path(__file__).resolve().parents[1] / "examples" / "page.html"
+        self.path.write_bytes(
+            example.read_bytes()
+            + b'<script src="https://example.invalid/app.js"></script>'
+            + b'<img src="https://example.invalid/book.jpg">'
+        )
+        before = self.path.read_bytes(), self.path.stat().st_mtime_ns
+        cache = self.path.parent / "cache"
+        with (
+            patch.dict(os.environ, XDG_CACHE_HOME=str(cache)),
+            patch(
+                "socket.socket", side_effect=AssertionError("Unexpected network")
+            ) as socket,
+            patch(
+                "socket.getaddrinfo", side_effect=AssertionError("Unexpected DNS")
+            ) as resolve,
+        ):
+            for args, lines in (
+                (
+                    ("--select", "main h2"),
+                    ("1. h2: Catalogue", "2. h2: Library accounts"),
+                ),
+                (
+                    ("--select", "nav a", "--attr", "HREF"),
+                    (
+                        "1. a: #catalogue",
+                        "2. a: hours.html",
+                        "3. a: https://library.example/visit",
+                    ),
+                ),
+                (
+                    ("--tables",),
+                    (
+                        "Table 1 | caption: Featured books",
+                        "    Cell 1 (th): Title",
+                        "    Cell 1 (td): Cloud Maps",
+                        "    Cell 1 (td): The Clockwork Garden",
+                    ),
+                ),
+            ):
+                with self.subTest(args=args):
+                    status, stdout, stderr = self.extract(*args)
+                    self.assertEqual((status, stderr), (0, apiweave.BANNER + "\n\n"))
+                    self.assertTrue(stdout.startswith("OFFLINE HTML EXTRACTION\n"))
+                    positions = [stdout.splitlines().index(line) for line in lines]
+                    self.assertEqual(positions, sorted(positions))
+                    self.assertTrue(stdout.endswith("No requests sent.\n"))
+        socket.assert_not_called()
+        resolve.assert_not_called()
+        self.assertFalse(cache.exists())
+        self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_attribute_states_and_zero_matches(self):
+        self.path.write_bytes(
+            b'<a></a><a href></a><a href="x&amp;y">Link</a>'
+            b'<a href="(empty attribute)"></a>'
+        )
+        status, stdout, _ = self.extract("--select", "a", "--attr", "href")
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            stdout.splitlines()[2:6],
+            [
+                "1. a (missing attribute)",
+                "2. a (empty attribute)",
+                "3. a: x&y",
+                "4. a: (empty attribute)",
+            ],
+        )
+        status, stdout, _ = self.extract("--select", "p")
+        self.assertEqual(status, 0)
+        self.assertIn("No matching elements.", stdout)
+        status, stdout, _ = self.extract("--tables")
+        self.assertEqual(status, 0)
+        self.assertIn("No tables found.", stdout)
+
+    def test_selectors_cannot_read_controls_and_leave_tree_intact(self):
+        self.path.write_bytes(
+            b'<main><input value="CONTROL-VALUE"><output><a href="/CONTROL-HREF">'
+            b'CONTROL-TEXT</a></output><p class="one two">Before '
+            b"<button><em>CONTROL-BUTTON</em></button> after</p>"
+            b'<a href="/visible">Visible</a></main>'
+        )
+        soup = html_reader.load_html(self.path)
+        original = str(soup)
+        with patch("html_reader.load_html", return_value=soup):
+            for args, expected in (
+                (
+                    ("--select", "input, output a, button em, main:has(input[value])"),
+                    "No matching elements.",
+                ),
+                (
+                    ("--select", "main:-soup-contains('CONTROL-TEXT'), output + p"),
+                    "No matching elements.",
+                ),
+                (("--select", "a", "--attr", "href"), "1. a: /visible"),
+                (("--select", "main > p.one:first-child"), "1. p: Before after"),
+            ):
+                with self.subTest(args=args):
+                    status, stdout, stderr = self.extract(*args)
+                    self.assertEqual(status, 0)
+                    self.assertIn(expected, stdout.splitlines())
+                    self.assertNotIn("CONTROL-", stdout + stderr)
+        self.assertEqual(str(soup), original)
+
+    def test_selector_copy_limits_element_depth(self):
+        heading = b"<h1>Deep heading</h1>"
+        self.path.write_bytes(
+            b"<div>" * 255 + heading + b"</div>" * 255 + b"<h1>Sibling heading</h1>"
+        )
+        status, stdout, _ = self.extract("--select", "h1")
+        self.assertEqual(status, 0)
+        self.assertIn("1. h1: Deep heading\n2. h1: Sibling heading\n", stdout)
+
+        self.path.write_bytes(b"<div>" * 256 + heading + b"</div>" * 256)
+        status, stdout, stderr = self.extract("--select", "h1")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn(
+            "CSS selector extraction supports at most 256 nested elements.", stderr
+        )
+        self.assertNotIn("Deep heading", stderr)
+
+        status, stdout, _ = self.extract()
+        self.assertEqual(status, 0)
+        self.assertIn("  H1: Deep heading", stdout)
+
+    def test_tables_keep_source_rows_cells_and_declared_spans(self):
+        self.path.write_bytes(
+            b'<table><caption>Outer</caption><tfoot><tr><th colspan="2">Footer</th></tr></tfoot>'
+            b'<tr><td rowspan="0">Outer value'
+            b"<table><caption>Inner</caption><tr><td>Inner value</td></tr></table>"
+            b"<button>CONTROL-CELL</button></td><td></td></tr>"
+            b"<tbody><tr></tr><tr><td>Last</td></tr></tbody></table><table></table>"
+            b"<output><table><tr><td>CONTROL-TABLE</td></tr></table></output>"
+        )
+        status, stdout, stderr = self.extract("--tables")
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            stdout.splitlines()[2:-2],
+            [
+                "Table 1 | caption: Outer",
+                "  Row 1:",
+                "    Cell 1 (th, colspan: 2): Footer",
+                "  Row 2:",
+                "    Cell 1 (td, rowspan: 0): Outer value",
+                "    Cell 2 (td): (empty)",
+                "  Row 3:",
+                "    (no cells)",
+                "  Row 4:",
+                "    Cell 1 (td): Last",
+                "Table 2 | caption: Inner",
+                "  Row 1:",
+                "    Cell 1 (td): Inner value",
+                "Table 3 | caption: (not declared)",
+                "  (no rows)",
+            ],
+        )
+        self.assertNotIn("CONTROL-", stdout + stderr)
+
+    def test_invalid_args_and_selectors_fail_before_reading(self):
+        html = ("--html", str(self.path))
+        with patch("html_reader.read_local_bytes") as read:
+            for args, message in (
+                (("--select", "p"), "require --html"),
+                (("--attr", "href"), "require --html"),
+                (("--request", "postman-echo", "--tables"), "require --html"),
+                (html + ("--attr", "href"), "--attr requires --select"),
+                (html + ("--select", "p", "--tables"), "cannot be combined"),
+                (html + ("--tables", "--tables"), "only once"),
+                (html + ("--select", "p", "--select", "a"), "only once"),
+                (
+                    html + ("--select", "p", "--attr", "id", "--attr", "class"),
+                    "only once",
+                ),
+                (html + ("--select", "p", "--attr", "bad\x1bname"), "attribute name"),
+                (html + ("--select", ""), "valid, supported CSS selector"),
+                (html + ("--select", "[private\x1b"), "valid, supported CSS selector"),
+                (html + ("--select", "p::before"), "valid, supported CSS selector"),
+                (html + ("--select", "a" * 1025), "at most 1024 characters"),
+                (html + ("--select", "p", "--limit", "1"), "--html accepts only"),
+            ):
+                with self.subTest(message=message):
+                    status, stdout, stderr = run_cli(*args)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn(message, stderr.splitlines()[-1])
+                    self.assertNotIn("private", stderr)
+                    self.assertNotIn("\x1b", stderr)
+            read.assert_not_called()
+
+    def test_extraction_escapes_values_and_filename_errors(self):
+        self.path.write_bytes(b'<p data-note="a&#10;b\x1b&#8238;">Caf&#233;\x1b</p>')
+        for args, line in (
+            (("--select", "p"), r"1. p: Café\x1b"),
+            (("--select", "p", "--attr", "data-note"), r"1. p: a\nb\x1b\u202e"),
+        ):
+            with self.subTest(args=args):
+                status, stdout, stderr = self.extract(*args)
+                self.assertEqual(status, 0)
+                self.assertIn(line, stdout.splitlines())
+                self.assertNotIn("\x1b", stdout + stderr)
+                self.assertNotIn("\u202e", stdout + stderr)
+        missing = self.path.with_name("missing-\n\x1b.html")
+        status, stdout, stderr = run_cli("--html", str(missing), "--tables")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn(f"Could not inspect {str(missing)!a}", stderr)
+        self.assertNotIn("\x1b", stderr)
+
+    def test_parser_and_matching_errors_are_sanitized(self):
+        self.path.write_bytes(b"<p>Fixture")
+        for target, error, message in (
+            (
+                "BeautifulSoup",
+                ParserRejectedMarkup("private"),
+                "Could not decode or parse",
+            ),
+            ("selection_records", RecursionError("private"), "nested too deeply"),
+        ):
+            with (
+                self.subTest(target=target),
+                patch(f"html_reader.{target}", side_effect=error),
+            ):
+                status, stdout, stderr = self.extract("--select", "p")
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn(message, stderr)
+                self.assertNotIn("private", stderr)
+
+    def test_truncation_stops_rendering_matches_and_cells(self):
+        self.path.write_bytes(
+            b"<p>Long text</p>" * 100
+            + b"<table><tr>"
+            + b"<td>Long text</td>" * 100
+            + b"</tr></table>"
+        )
+        for args in (("--select", "p"), ("--tables",)):
+            with (
+                self.subTest(args=args),
+                patch("html_reader.MAX_REPORT_BYTES", 400),
+                patch("html_reader.report_text", wraps=html_reader.report_text) as text,
+            ):
+                status, stdout, _ = self.extract(*args)
+                self.assertEqual(status, 0)
+                _, _, report = stdout.partition("\n")
+                self.assertLessEqual(len(report.encode()), 400)
+                self.assertIn(
+                    "Report truncated at 256 KiB; results are incomplete.", report
+                )
+                self.assertTrue(report.endswith("No requests sent.\n"))
+                self.assertLess(text.call_count, 100)
+
+    def test_help_version_and_existing_abbreviations(self):
+        status, stdout, stderr = run_cli("--help")
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(run_cli("--h"), (status, stdout, stderr))
+        for flag in ("--select SELECTOR", "--attr ATTRIBUTE", "--tables"):
+            self.assertIn(flag, stdout)
+        self.assertEqual(run_cli("--v"), (0, "APIWeave 1.2.0\n", ""))
+        self.path.write_bytes(b"<title>Example</title>")
+        self.assertEqual(run_cli("--ht", str(self.path)), self.extract())
+        for flag in ("--s", "--sa", "--save-response"):
+            with (
+                self.subTest(flag=flag),
+                patch("apiweave.run_request", return_value=0) as run,
+            ):
+                status, _, _ = run_cli(
+                    "--request", "postman-echo", flag, "snapshot.json"
+                )
+                self.assertEqual(status, 0)
+                self.assertEqual(
+                    run.call_args.kwargs["save_response"], Path("snapshot.json")
+                )
+        status, stdout, stderr = run_cli(
+            "--request", "postman-echo", "--s=a.json", "--save-response=b.json"
+        )
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("--save-response may be specified only once", stderr)
 
 
 class ExistingModeTests(unittest.TestCase):

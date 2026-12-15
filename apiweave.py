@@ -21,7 +21,7 @@ from urllib.parse import urlencode, urlsplit
 import requests
 from urllib3.exceptions import ReadTimeoutError
 
-from html_reader import HTMLReaderError, inspect_html
+from html_reader import HTMLReaderError, compile_selector, extract_html, inspect_html
 from openapi_reader import OpenAPIError, inspect_openapi
 from response_snapshot import (
     MAX_SNAPSHOT_BYTES,
@@ -72,7 +72,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION:<40} | o
@@ -501,14 +501,19 @@ def run_openapi(path, method=None, path_filter=None):
     return 0
 
 
-def run_html(path):
+def run_html(path, *, selector=None, attribute=None, tables=False):
+    heading = "OFFLINE HTML INSPECTION"
     try:
-        overview = inspect_html(path)
+        if selector is not None or tables:
+            heading = "OFFLINE HTML EXTRACTION"
+            overview = extract_html(path, selector=selector, attribute=attribute)
+        else:
+            overview = inspect_html(path)
     except (OSError, HTMLReaderError) as error:
         message = error.strerror if isinstance(error, OSError) else str(error)
         report("[ERROR]", f"Could not inspect {str(path)!a}: {message}", RED)
         return 1
-    print_offline_overview("OFFLINE HTML INSPECTION", overview)
+    print_offline_overview(heading, overview)
     return 0
 
 
@@ -833,6 +838,26 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Inspect a local HTML document without network access",
     )
+    parser.add_argument(
+        "--select",
+        action="append",
+        metavar="SELECTOR",
+        default=argparse.SUPPRESS,
+        help="Extract text from CSS matches (requires --html)",
+    )
+    parser.add_argument(
+        "--attr",
+        action="append",
+        metavar="ATTRIBUTE",
+        default=argparse.SUPPRESS,
+        help="Extract one attribute instead of text (requires --select)",
+    )
+    parser.add_argument(
+        "--tables",
+        action="count",
+        default=argparse.SUPPRESS,
+        help="Extract table rows and cells (requires --html; excludes --select)",
+    )
     modes.add_argument(
         "--openapi",
         type=file_path,
@@ -907,6 +932,15 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Save a response snapshot to a new JSON file (requires --request)",
     )
+    # Keep the existing --save-response abbreviation now that --select exists.
+    parser.add_argument(
+        "--s",
+        dest="save_response",
+        action="append",
+        type=file_path,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument(
         "--limit",
         type=int,
@@ -940,11 +974,40 @@ def main(argv=None):
         print(f"APIWeave {VERSION}")
         return 0
     html = args.get("html")
+    extraction_options = {"select", "attr", "tables"}
+    selector = attribute = None
+    tables = args.get("tables", 0)
     if html:
         if len(html) != 1:
             parser.usage_error("--html may be specified only once")
-        if len(args) != 1:
-            parser.usage_error("--html cannot be combined with other options")
+        if args.keys() - extraction_options - {"html"}:
+            parser.usage_error("--html accepts only --select, --attr, or --tables")
+        selectors = args.get("select", ())
+        attributes = args.get("attr", ())
+        if len(selectors) > 1 or len(attributes) > 1 or tables > 1:
+            parser.usage_error("Specify each HTML extraction option only once")
+        if attributes and not selectors:
+            parser.usage_error("--attr requires --select")
+        if selectors and tables:
+            parser.usage_error("--select and --tables cannot be combined")
+        if attributes:
+            name = attributes[0]
+            if (
+                not 1 <= len(name) <= 128
+                or not name.isprintable()
+                or not re.fullmatch(r"""[^\s"'<>/=]+""", name)
+            ):
+                parser.usage_error(
+                    "--attr must be an HTML attribute name (1–128 characters)"
+                )
+            attribute = name.lower()
+        if selectors:
+            try:
+                selector = compile_selector(selectors[0])
+            except HTMLReaderError as error:
+                parser.usage_error(str(error))
+    elif extraction_options & args.keys():
+        parser.usage_error("--select, --attr, and --tables require --html")
     openapi = args.get("openapi")
     if openapi is not None and len(openapi) > 1:
         parser.usage_error("--openapi may be specified only once")
@@ -1032,7 +1095,9 @@ def main(argv=None):
             parser.usage_error(str(error))
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
     if html:
-        return run_html(html[0])
+        return run_html(
+            html[0], selector=selector, attribute=attribute, tables=bool(tables)
+        )
     if openapi is not None:
         return run_openapi(openapi, openapi_method, openapi_path)
     if read_response or compare_responses:
