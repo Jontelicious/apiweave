@@ -1,0 +1,9 @@
+HTTP/1.1 200 OK
+Date: Tue, 15 Dec 2026 12:00:00 GMT
+Content-Type: text/html; charset=UTF-8
+Content-Length: 42
+Set-Cookie: demo_session=synthetic-session; HttpOnly
+set-cookie: demo_theme=synthetic-theme
+X-Example-Token: synthetic-token
+Content-Security-Policy: default-src 'self'
+X-Content-Type-Options: nosniff

@@ -71,6 +71,7 @@ class MetadataTests(unittest.TestCase):
             ("llms", "llms.txt", "Section: Optional"),
             ("sitemap", "sitemap.xml", "Entries: 2"),
             ("sitemap", "sitemap-index.xml", "Entries: 1"),
+            ("headers", "headers.txt", "Status: 200"),
         ):
             with self.subTest(filename=filename):
                 path = EXAMPLES / filename
@@ -126,6 +127,19 @@ class MetadataTests(unittest.TestCase):
                     self.assertEqual((code, stdout), (2, ""))
                     self.assertNotIn("\x1b", stderr)
                     self.assertNotIn("missing.txt", stderr)
+
+    def test_metadata_type_guidance_uses_the_registry(self):
+        with patch.dict(metadata_reader.PARSERS, {"synthetic-kind": None}):
+            code, stdout, stderr = run_cli("--help")
+            self.assertEqual((code, stderr), (0, ""))
+            self.assertIn("synthetic-kind", stdout)
+            code, stdout, stderr = run_cli("--metadata", "invalid-type", "missing.txt")
+            self.assertEqual((code, stdout), (2, ""))
+            self.assertIn(
+                f"--metadata TYPE must be one of: {', '.join(metadata_reader.PARSERS)}",
+                stderr,
+            )
+            self.assertNotIn("invalid-type", stderr)
 
     def test_path_errors_are_sanitized_and_nonregular_files_are_rejected(self):
         path = self.path.with_name("missing\x1b\n")
@@ -296,6 +310,110 @@ class MetadataTests(unittest.TestCase):
             self.assertIn(expected, stdout)
         self.assertNotIn("Fake", stdout)
 
+    def test_header_report_keeps_occurrences_and_withholds_values_by_default(self):
+        code, stdout, stderr = self.inspect(
+            "headers",
+            "HTTP/1.1 200 synthetic-reason\r\n"
+            "Content-Type: text/html; note=synthetic-parameter\r\n"
+            "cOnTeNt-TyPe: invalid-synthetic-type\r\n"
+            "CONTENT-TYPE: application/json\r\n"
+            "Content-Length:\t00042 \r\n"
+            "content-length: ４２\r\n"
+            "Date: Tue, 15 Dec 2026 12:00:00 GMT\r\n"
+            "date: Tue, 15 Dez 2026 12:00:00 GMT\r\n"
+            "Set-Cookie: synthetic-cookie-one\r\n"
+            "set-cookie: synthetic-cookie-two\r\n"
+            "Authorization: Bearer synthetic-auth\r\n"
+            "WWW-Authenticate: synthetic-challenge\r\n"
+            "X-Example-Token: synthetic-token\r\n"
+            "Content-Security-Policy: synthetic-policy\r\n"
+            "Location: https://example.com/synthetic-redirect\r\n\r\n",
+        )
+        self.assertEqual(code, 0, stderr)
+        for expected in (
+            "Protocol: HTTP/1.1\nStatus: 200\n",
+            "Header fields: 14 occurrences | 9 distinct names",
+            "content-type (3)\n    text/html\n    (value withheld)\n    application/json",
+            "content-length (2)\n    00042\n    (value withheld)",
+            "date (2)\n    Tue, 15 Dec 2026 12:00:00 GMT\n    (value withheld)",
+            "set-cookie (2)\n  authorization (1)\n  www-authenticate (1)",
+            "x-example-token (1)",
+            "content-security-policy: present",
+            "strict-transport-security: not present",
+            "location (1)",
+        ):
+            self.assertIn(expected, stdout)
+        self.assertNotIn("synthetic-", stdout + stderr)
+        self.assertNotIn("example.com", stdout + stderr)
+        self.assertNotIn("４２", stdout + stderr)
+
+    def test_header_status_bounds_eof_and_ascii_field_tokens(self):
+        for protocol, status, ending in (
+            ("HTTP/1.0", "100", ""),
+            ("HTTP/1.1", "599", "\n"),
+        ):
+            with self.subTest(protocol=protocol, status=status):
+                stdout = self.assert_report(
+                    "headers", f"{protocol} {status} \nX!#$%&'*+-.^_`|~0:\t{ending}"
+                )
+                self.assertIn(f"Protocol: {protocol}\nStatus: {status}", stdout)
+                self.assertIn("x!#$%&'*+-.^_`|~0 (1)", stdout)
+        stdout = self.assert_report("headers", "HTTP/1.1 204 No Content")
+        self.assertIn("Header fields: 0 occurrences | 0 distinct names", stdout)
+
+    def test_header_parser_rejects_malformed_or_extra_content_without_echoing_it(self):
+        status = "HTTP/1.1 200 OK\n"
+        for document, error in (
+            ("HTTP/2 200 synthetic-reason\n", "status line"),
+            ("HTTP/1.1 099 synthetic-reason\n", "status line"),
+            ("HTTP/1.1 600 synthetic-reason\n", "status line"),
+            ("HTTP/1.1 2000 synthetic-reason\n", "status line"),
+            ("HTTP/1.1 ２０0 synthetic-reason\n", "status line"),
+            (status.replace("OK", "\x1bsynthetic-reason"), "status line"),
+            (
+                status + "Set-Cookie: synthetic-cookie\n\tcontinuation",
+                "Folded HTTP header",
+            ),
+            (status + "Set-Cookie : synthetic-cookie", "Malformed HTTP header"),
+            (status + "X/Broken: synthetic-value", "Malformed HTTP header"),
+            (status + "X-Café: synthetic-value", "Malformed HTTP header"),
+            (status + "Set-Cookie: synthetic\x00cookie", "Malformed HTTP header"),
+            (status + "Set-Cookie: synthetic\rcookie", "Malformed HTTP header"),
+            (status + "Set-Cookie: synthetic\x85cookie", "Malformed HTTP header"),
+            (status + "no-colon-synthetic-header", "Malformed HTTP header"),
+            (status + "HTTP/1.0 200 synthetic-second\n", "Malformed HTTP header"),
+            (
+                status + "\nHTTP/1.0 200 synthetic-second\n",
+                "after the HTTP header terminator",
+            ),
+            (status + "\nsynthetic-body", "after the HTTP header terminator"),
+            (status + "\n\n", "after the HTTP header terminator"),
+        ):
+            with self.subTest(document=document):
+                code, stdout, stderr = self.inspect("headers", document)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(error, stderr)
+                self.assertNotIn("synthetic", stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertNotIn("\x1b", stderr)
+
+    def test_header_validation_runs_past_output_cutoff(self):
+        capture = (
+            "HTTP/1.1 200 OK\nContent-Length: "
+            + "9" * 5000
+            + "\n"
+            + ("Content-Length: " + "9" * 170 + "\n") * 19
+        )
+        with patch.object(metadata_reader, "MAX_REPORT_BYTES", 1024):
+            stdout = self.assert_report("headers", capture)
+            self.assertIn("content-length (20)", stdout)
+            self.assertIn("    " + "9" * 160 + "...", stdout)
+            self.assertIn("Report truncated", stdout)
+            self.assertLessEqual(len(stdout.partition("\n")[2].encode("utf-8")), 1024)
+            self.assert_error(
+                "headers", capture + "Bad header", "Malformed HTTP header"
+            )
+
     @unittest.skipUnless(SITEMAP_SUPPORTED, "requires Expat 2.7.2 or newer")
     def test_sitemap_reports_only_supported_direct_fields(self):
         stdout = self.assert_report(
@@ -378,6 +496,7 @@ class MetadataTests(unittest.TestCase):
                 ("robots", "User-agent: *"),
                 ("security", "Contact: example"),
                 ("llms", "# Example"),
+                ("headers", "HTTP/1.1 200 OK"),
             ):
                 self.assert_report(kind, data)
         if SITEMAP_SUPPORTED:
@@ -389,6 +508,7 @@ class MetadataTests(unittest.TestCase):
             ("robots", "", 512 * 1024, "512 KiB"),
             ("security", "", 512 * 1024, "512 KiB"),
             ("llms", "", 512 * 1024, "512 KiB"),
+            ("headers", "HTTP/1.1 200 OK\nX-Filler:", 512 * 1024, "512 KiB"),
             ("sitemap", "<urlset/>", 1024 * 1024, "1 MiB"),
         ):
             if kind == "sitemap" and not SITEMAP_SUPPORTED:

@@ -2,6 +2,7 @@
 
 import base64
 import re
+from collections import Counter
 from datetime import datetime, timezone
 from xml.etree import ElementTree
 from xml.parsers import expat
@@ -39,6 +40,28 @@ XML_ENCODING = re.compile(r"""\bencoding[ \t\r\n]*=[ \t\r\n]*(['"])(.*?)\1""")
 XML_MARKUP = re.compile(
     r"<!--.*?(?:-->|\Z)|<!\[CDATA\[.*?(?:\]\]>|\Z)|<\?.*?(?:\?>|\Z)|<!DOCTYPE|<!ENTITY",
     re.DOTALL,
+)
+HTTP_STATUS_LINE = re.compile(r"(HTTP/1\.[01]) ([1-5][0-9]{2}) [^\n]*")
+HTTP_TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+HTTP_FIELD_NAME = re.compile(HTTP_TOKEN)
+HTTP_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+HEADER_VALUE_PATTERNS = {
+    "content-type": re.compile(rf"{HTTP_TOKEN}/{HTTP_TOKEN}"),
+    "content-length": re.compile(r"[0-9]+"),
+    "date": re.compile(
+        r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?:0[1-9]|[12][0-9]|3[01]) "
+        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{4} "
+        r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:(?:[0-5][0-9]|60) GMT"
+    ),
+}
+SECURITY_HEADER_NAMES = (
+    "content-security-policy",
+    "content-security-policy-report-only",
+    "strict-transport-security",
+    "x-content-type-options",
+    "x-frame-options",
+    "referrer-policy",
+    "permissions-policy",
 )
 
 
@@ -331,11 +354,64 @@ def sitemap_lines(document):
                 yield f"  {field_names[field.tag]}: {display((field.text or '').strip())}"
 
 
+def header_lines(document):
+    """Validate one LF-normalized HTTP response header block and yield a report."""
+    # Remove the last line ending, keeping any blank header terminator visible.
+    lines = document.removesuffix("\n").split("\n")
+    status = HTTP_STATUS_LINE.fullmatch(lines[0])
+    if not status or HTTP_CONTROL.search(lines[0]):
+        raise MetadataError("Expected a valid HTTP/1.0 or HTTP/1.1 status line.")
+
+    counts = Counter()
+    values = {}
+    # Finish validation before yielding: bounded_join may stop consuming the report.
+    for number, line in enumerate(lines[1:], 2):
+        if not line:
+            if number != len(lines):
+                raise MetadataError(
+                    "Unexpected content after the HTTP header terminator."
+                )
+            break
+        if line.startswith((" ", "\t")):
+            raise MetadataError(f"Folded HTTP header at line {number}.")
+        name, colon, value = line.partition(":")
+        if (
+            not colon
+            or not HTTP_FIELD_NAME.fullmatch(name)
+            or HTTP_CONTROL.search(value)
+        ):
+            raise MetadataError(f"Malformed HTTP header at line {number}.")
+        name = name.lower()
+        counts[name] += 1
+        # Withhold every value outside the allowlist, including arbitrary extensions.
+        if name in HEADER_VALUE_PATTERNS:
+            if name == "content-type":
+                value = value.partition(";")[0]
+            value = value.strip(" \t")
+            recognized = value if HEADER_VALUE_PATTERNS[name].fullmatch(value) else None
+            values.setdefault(name, []).append(recognized)
+
+    yield "Document: HTTP response headers"
+    yield f"Protocol: {status[1]}"
+    yield f"Status: {status[2]}"
+    yield f"Header fields: {sum(counts.values())} occurrences | {len(counts)} distinct names"
+    yield "\nSecurity-related header presence:"
+    for name in SECURITY_HEADER_NAMES:
+        yield f"  {name}: {'present' if name in counts else 'not present'}"
+    if counts:
+        yield "\nHeaders:"
+    for name, count in counts.items():
+        yield f"  {display(name)} ({count})"
+        for value in values.get(name, ()):
+            yield f"    {display(value) if value is not None else '(value withheld)'}"
+
+
 PARSERS = {
     "robots": robots_lines,
     "security": security_lines,
     "llms": llms_lines,
     "sitemap": sitemap_lines,
+    "headers": header_lines,
 }
 
 

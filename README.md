@@ -1,4 +1,4 @@
-# APIWeave v1.4.0
+# APIWeave v1.5.0
 
 **API & Web Data Inspection Toolkit**
 
@@ -19,7 +19,7 @@ evolution family.
   snapshots, including snapshots from earlier APIWeave versions.
 - Offline HTML inspection and structured extraction with JSON and CSV export.
 - Offline website metadata inspection for `robots.txt`, `security.txt`,
-  `llms.txt`, and XML sitemaps and sitemap indexes.
+  `llms.txt`, XML sitemaps and sitemap indexes, and HTTP response header captures.
 - Two direct runtime dependencies: `requests` and `beautifulsoup4`.
 
 ## Assignment and status
@@ -67,6 +67,7 @@ python apiweave.py --metadata security examples/security.txt
 python apiweave.py --metadata llms examples/llms.txt
 python apiweave.py --metadata sitemap examples/sitemap.xml
 python apiweave.py --metadata sitemap examples/sitemap-index.xml
+python apiweave.py --metadata headers examples/headers.txt
 python apiweave.py --version
 python apiweave.py --help
 ```
@@ -101,13 +102,15 @@ python apiweave.py --help
 - `--output FILE --format json|csv`: export HTML extraction to a new file.
   Requires `--html` with `--select` or `--tables`.
 - `--metadata TYPE FILE`: inspect one local website metadata document. Use
-  `robots`, `security`, `llms`, or `sitemap` as `TYPE`, without other options.
-- `-h`, `--help`: show the banner, modes, and defaults without network access.
-- `--version`: print `APIWeave 1.4.0` and exit `0` without network access,
+  `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
+- `-h`, `--help`: show the banner, grouped options, defaults, and examples
+  without network access.
+- `--version`: print `APIWeave 1.5.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
-PokéAPI is the default. The other modes (`--request`, `--openapi`, `--html`,
+The no-argument PokéAPI workflow can send network requests. Explicit modes
+(`--request`, `--openapi`, `--html`,
 `--metadata`, `--read-response`, and `--compare-responses`) are mutually
 exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
 
@@ -174,7 +177,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.4.0                                    | o
+  o | APIWeave v1.5.0                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
@@ -572,7 +575,7 @@ control exclusion and the selector depth limit.
 
 ## Offline website metadata inspection
 
-The five commands in [Usage](#usage) read synthetic example files from the
+The six metadata commands in [Usage](#usage) read synthetic example files from the
 repository. For example, `python apiweave.py --metadata sitemap examples/sitemap-index.xml`
 prints:
 
@@ -622,8 +625,17 @@ Documented metadata only. No requests sent.
   It shows `loc` and `lastmod`, plus `changefreq` and `priority` for URL
   entries. Extensions are ignored in the report. It does not validate the
   full schema, URLs, dates or host restrictions.
+- **HTTP response headers** ([RFC 9110](https://www.rfc-editor.org/rfc/rfc9110),
+  [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112)): inspects one HTTP/1.0 or
+  HTTP/1.1 header-only capture with CRLF or LF line endings. Use a status line
+  such as `HTTP/1.1 200 OK`: the code must be three ASCII digits in `100`–`599`,
+  and the space after it is required even if the reason phrase is empty.
+  The block can end at EOF or with one blank terminator. Bare CR, prohibited
+  control characters, folded fields, bodies, and additional responses are
+  rejected. The report shows protocol, numeric status, case-insensitive field
+  counts, and security-related header presence.
 
-The mode reads one regular file as UTF-8 (optional UTF-8 BOM). The three text
+The mode reads one regular file as UTF-8 (optional UTF-8 BOM). The four text
 formats are limited to **512 KiB** each. Sitemaps are limited to **1 MiB**,
 **32 element levels** (root at level 1), and **20,000 elements**, including
 extension elements. The XML reader rejects unsupported encodings, NUL
@@ -639,6 +651,33 @@ Inspection performs no network operations, follows no declared resources
 and does not write to the supplied file. Exit codes: `0` for an inspected
 document (possibly with findings), `1` for an input or inspection error, and
 `2` for invalid CLI use.
+
+### HTTP header values
+
+The header report displays only recognized forms of `Content-Type` (media type
+without parameters), `Content-Length` (ASCII decimal text), and `Date`
+(IMF-fixdate form). Repeated values for these fields are reported in order.
+The reason phrase is withheld. All other fields, including cookies,
+authentication headers, tokens and redirect locations, expose only names and
+counts. This allowlist is not a general secret detector. Inspection does not
+validate full HTTP semantics, parse a body, follow URLs, or assess security.
+
+Excerpt from `python apiweave.py --metadata headers examples/headers.txt`:
+
+```text
+OFFLINE WEBSITE METADATA INSPECTION
+Document: HTTP response headers
+Protocol: HTTP/1.1
+Status: 200
+Header fields: 8 occurrences | 7 distinct names
+
+Security-related header presence:
+  content-security-policy: present
+  content-security-policy-report-only: not present
+```
+
+In the field list, `set-cookie (2)` counts the two occurrences without
+displaying their values.
 
 ## How the requests depend on each other
 
@@ -700,11 +739,17 @@ The virtual environment, Ruff, and the test suite are not needed to run APIWeave
 
 ## Python compatibility
 
-- AgentVM: v1.3.0 regression suite verified on CPython 3.14.10.
+- AgentVM: v1.4.0 baseline verified on CPython 3.14.10 with Expat 2.9.0
+  and 99 passing tests.
 - Linux Mint: v1.2.0 and v1.3.0 verified on CPython 3.12.3. v1.3.0 had 81 passing tests
   (`MINT_V130_VERIFICATION=PASS`). Evidence: `APIWeave-v130-Mint-tUp6EG.log`,
   SHA-256 `c19d3a347d738b532b5fc92e0bd52de80ca0d4613d8eee4926440aa63bcbd13b`.
-  v1.4.0 Mint verification is pending.
+- Linux Mint: v1.4.0 verified on CPython 3.12.3 with Expat 2.6.1,
+  96 passing tests and three expected skips
+  (`MINT_V140_VERIFICATION=PASS_WITH_LIMITATION`). AW140-L01: sitemap inspection
+  requires Expat 2.7.2 or newer. Evidence: `APIWeave-v140-Mint-5jP9GB.log`,
+  SHA-256 `826e4aa0d36597ece2da66c2ffcd02840e5aeff48502af226cf153ae6c4e82ac`.
+  v1.5.0 Mint verification is pending.
 - Python 3.10 is the intended minimum. Compatibility with 3.10 and 3.11 has
   not been verified for this release.
 

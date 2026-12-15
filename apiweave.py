@@ -82,7 +82,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION:<40} | o
@@ -175,6 +175,12 @@ class BannerParser(argparse.ArgumentParser):
 
     def usage_error(self, message):
         super().error(message)
+
+
+class HelpFormatter(
+    argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter
+):
+    """Keep default annotations and preserve one example per help line."""
 
 
 def report(label, message, colour=BLUE):
@@ -889,24 +895,41 @@ def run_request(
 
 
 def main(argv=None):
+    metadata_types = ", ".join(METADATA_PARSERS)
     parser = BannerParser(
         description="Inspect local HTML, website metadata, OpenAPI, or response "
         "snapshots, send a demo request, or follow the PokéAPI chain.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python apiweave.py --metadata headers examples/headers.txt\n"
+            "  python apiweave.py --html examples/page.html --tables\n"
+            "  python apiweave.py --openapi examples/openapi.json --openapi-method GET\n"
+            "  python apiweave.py --limit 2  # Network-active PokéAPI workflow"
+        ),
+        formatter_class=HelpFormatter,
         exit_on_error=False,
     )
     if hasattr(parser, "color"):
         parser.color = False
     # Keep the existing --help abbreviation now that --html also starts with --h.
     parser.add_argument("--h", action="help", help=argparse.SUPPRESS)
-    modes = parser.add_mutually_exclusive_group()
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Show the application version and exit without network access",
+    )
+    modes = parser.add_argument_group(
+        "Modes (choose one)",
+        "With no mode selected, run the network-active PokéAPI workflow.",
+    ).add_mutually_exclusive_group()
     modes.add_argument(
         "--metadata",
         nargs=2,
         action="append",
         metavar=("TYPE", "FILE"),
         default=argparse.SUPPRESS,
-        help="Inspect local website metadata: robots, security, llms, or sitemap",
+        help=f"Inspect local website metadata: {metadata_types}",
     )
     modes.add_argument(
         "--html",
@@ -916,41 +939,6 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Inspect a local HTML document without network access",
     )
-    parser.add_argument(
-        "--select",
-        action="append",
-        metavar="SELECTOR",
-        default=argparse.SUPPRESS,
-        help="Extract text from CSS matches (requires --html)",
-    )
-    parser.add_argument(
-        "--attr",
-        action="append",
-        metavar="ATTRIBUTE",
-        default=argparse.SUPPRESS,
-        help="Extract one attribute instead of text (requires --select)",
-    )
-    parser.add_argument(
-        "--tables",
-        action="count",
-        default=argparse.SUPPRESS,
-        help="Extract table rows and cells (requires --html; excludes --select)",
-    )
-    parser.add_argument(
-        "--output",
-        action="append",
-        type=file_path,
-        metavar="FILE",
-        default=argparse.SUPPRESS,
-        help="Save HTML extraction to a new file (requires --format)",
-    )
-    parser.add_argument(
-        "--format",
-        action="append",
-        choices=("json", "csv"),
-        default=argparse.SUPPRESS,
-        help="HTML export format (table CSV contains cell text only)",
-    )
     modes.add_argument(
         "--openapi",
         type=file_path,
@@ -958,26 +946,6 @@ def main(argv=None):
         metavar="FILE",
         default=argparse.SUPPRESS,
         help="Inspect a local OpenAPI 3.x JSON document without network access",
-    )
-    parser.add_argument(
-        "--version",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Show the application version and exit without network access",
-    )
-    parser.add_argument(
-        "--openapi-method",
-        action="append",
-        metavar="METHOD",
-        default=argparse.SUPPRESS,
-        help="Show only operations with this method (requires --openapi)",
-    )
-    parser.add_argument(
-        "--openapi-path",
-        action="append",
-        metavar="PATH",
-        default=argparse.SUPPRESS,
-        help="Show only operations on this exact path (requires --openapi)",
     )
     modes.add_argument(
         "--request",
@@ -1003,21 +971,73 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Compare two saved response snapshots without network access",
     )
-    parser.add_argument(
+    html_group = parser.add_argument_group("HTML extraction and export")
+    html_group.add_argument(
+        "--select",
+        action="append",
+        metavar="SELECTOR",
+        default=argparse.SUPPRESS,
+        help="Extract text from CSS matches (requires --html)",
+    )
+    html_group.add_argument(
+        "--attr",
+        action="append",
+        metavar="ATTRIBUTE",
+        default=argparse.SUPPRESS,
+        help="Extract one attribute instead of text (requires --select)",
+    )
+    html_group.add_argument(
+        "--tables",
+        action="count",
+        default=argparse.SUPPRESS,
+        help="Extract table rows and cells (requires --html; excludes --select)",
+    )
+    html_group.add_argument(
+        "--output",
+        action="append",
+        type=file_path,
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Save HTML extraction to a new file (requires --format)",
+    )
+    html_group.add_argument(
+        "--format",
+        action="append",
+        choices=("json", "csv"),
+        default=argparse.SUPPRESS,
+        help="HTML export format (table CSV contains cell text only)",
+    )
+    openapi_group = parser.add_argument_group("OpenAPI filters")
+    openapi_group.add_argument(
+        "--openapi-method",
+        action="append",
+        metavar="METHOD",
+        default=argparse.SUPPRESS,
+        help="Show only operations with this method (requires --openapi)",
+    )
+    openapi_group.add_argument(
+        "--openapi-path",
+        action="append",
+        metavar="PATH",
+        default=argparse.SUPPRESS,
+        help="Show only operations on this exact path (requires --openapi)",
+    )
+    request_group = parser.add_argument_group("Demo request options")
+    request_group.add_argument(
         "--param",
         action="append",
         metavar="KEY=VALUE",
         default=argparse.SUPPRESS,
         help="Add a query parameter to --request postman-echo (repeatable)",
     )
-    parser.add_argument(
+    request_group.add_argument(
         "--json",
         action="append",
         metavar="OBJECT",
         default=argparse.SUPPRESS,
         help="Send one JSON object with --request postman-echo-post (required for POST)",
     )
-    parser.add_argument(
+    request_group.add_argument(
         "--save-response",
         action="append",
         type=file_path,
@@ -1026,7 +1046,7 @@ def main(argv=None):
         help="Save a response snapshot to a new JSON file (requires --request)",
     )
     # Keep the existing --save-response abbreviation now that --select exists.
-    parser.add_argument(
+    request_group.add_argument(
         "--s",
         dest="save_response",
         action="append",
@@ -1034,26 +1054,27 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
     )
-    parser.add_argument(
+    pokeapi_group = parser.add_argument_group("PokéAPI options")
+    pokeapi_group.add_argument(
         "--limit",
         type=int,
         default=argparse.SUPPRESS,
         help="PokéAPI species page size (1-20; default: 1)",
     )
-    parser.add_argument(
+    pokeapi_group.add_argument(
         "--offset",
         type=int,
         default=argparse.SUPPRESS,
         help="PokéAPI zero-based starting position (default: 0)",
     )
-    parser.add_argument(
+    pokeapi_group.add_argument(
         "--export-json",
         type=file_path,
         metavar="FILE",
         default=argparse.SUPPRESS,
         help="Save the PokéAPI result to a new JSON file",
     )
-    parser.add_argument(
+    pokeapi_group.add_argument(
         "--inspect",
         action="store_true",
         default=argparse.SUPPRESS,
@@ -1074,9 +1095,7 @@ def main(argv=None):
             )
         kind, filename = metadata[0]
         if kind not in METADATA_PARSERS:
-            parser.usage_error(
-                "--metadata TYPE must be robots, security, llms, or sitemap"
-            )
+            parser.usage_error(f"--metadata TYPE must be one of: {metadata_types}")
         try:
             if "\0" in filename:
                 raise argparse.ArgumentTypeError("expected a file path without NUL")

@@ -148,6 +148,14 @@ class RequestModeTests(unittest.TestCase):
             "--save-response FILE",
             "--read-response FILE",
             "--compare-responses BEFORE AFTER",
+            "Modes (choose one):",
+            "HTML extraction and export:",
+            "OpenAPI filters:",
+            "Demo request options:",
+            "PokéAPI options:",
+            "python apiweave.py --metadata headers examples/headers.txt",
+            "python apiweave.py --limit 2  # Network-active PokéAPI workflow",
+            "network-active PokéAPI workflow",
         ):
             self.assertIn(text, stdout)
 
@@ -162,6 +170,8 @@ class RequestModeTests(unittest.TestCase):
             base + ("--offset", "0"),
             base + ("--export-json", "result.json"),
             ("--openapi", "spec.json", "--inspect"),
+            ("--metadata", "headers", "missing.txt", *base),
+            ("--metadata", "headers", "missing.txt", "--limit", "1"),
         ):
             with self.subTest(args=args):
                 status, stdout, stderr = run_cli(*args)
@@ -1959,7 +1969,7 @@ class HtmlExtractionTests(unittest.TestCase):
         self.assertEqual(run_cli("--h"), (status, stdout, stderr))
         for flag in ("--select SELECTOR", "--attr ATTRIBUTE", "--tables"):
             self.assertIn(flag, stdout)
-        self.assertEqual(run_cli("--v"), (0, "APIWeave 1.4.0\n", ""))
+        self.assertEqual(run_cli("--v"), (0, "APIWeave 1.5.0\n", ""))
         self.path.write_bytes(b"<title>Example</title>")
         self.assertEqual(run_cli("--ht", str(self.path)), self.extract())
         for flag in ("--s", "--sa", "--save-response"):
@@ -2300,6 +2310,19 @@ class HtmlExportTests(unittest.TestCase):
 
 
 class ExistingModeTests(unittest.TestCase):
+    def test_pokeapi_default_dispatch_and_limit_abbreviation(self):
+        for args, limit in (((), 1), (("--lim", "2"), 2)):
+            with (
+                self.subTest(args=args),
+                patch("apiweave.run_pokeapi", return_value=0) as run,
+            ):
+                status, stdout, stderr = run_cli(*args)
+                self.assertEqual((status, stdout), (0, ""))
+                self.assertIn(f"APIWeave v{apiweave.VERSION}", stderr)
+                run.assert_called_once_with(
+                    limit, 0, export_json=None, inspect_responses=False
+                )
+
     def test_pokeapi_inspection_cache_and_export(self):
         species_url = "https://pokeapi.co/api/v2/pokemon-species/1/"
         chain_url = "https://pokeapi.co/api/v2/evolution-chain/1/"
