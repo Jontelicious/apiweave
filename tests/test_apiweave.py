@@ -1,4 +1,5 @@
 import csv
+import itertools
 import json
 import os
 import ssl
@@ -208,6 +209,18 @@ class RequestModeTests(unittest.TestCase):
                 self.assertIn("error:", stderr)
                 self.assertIn("--version cannot be combined", stderr)
         self.https.assert_not_called()
+
+    def test_banner_borders_and_pins_align(self):
+        lines = apiweave.BANNER.splitlines()
+        left, right = lines[0].index("."), lines[0].rindex(".")
+        self.assertEqual(len(lines), 9)
+        for line in lines[1:-1]:
+            self.assertEqual((line[left], line[right]), ("|", "|"))
+        self.assertEqual((lines[-1][left], lines[-1][right]), ("'", "'"))
+        pins = [i for i, ch in enumerate(lines[-1]) if ch == "v"]
+        spacing = {b - a for a, b in itertools.pairwise(pins)}
+        self.assertEqual(len(spacing), 1)
+        self.assertEqual(pins[0] - left - 1, right - pins[-1] - 1)
 
     def test_argparse_errors_do_not_echo_raw_arguments(self):
         base = ("--request", "postman-echo", "--param", "topic=one")

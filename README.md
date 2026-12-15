@@ -1,4 +1,4 @@
-# APIWeave v1.6.0
+# APIWeave v1.6.1
 
 **API & Web Data Inspection Toolkit**
 
@@ -71,12 +71,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.6.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.6.1-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.6.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.6.1-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -164,7 +164,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.6.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.6.1` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -236,14 +236,14 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.6.0                                    | o
+  o | APIWeave v1.6.1                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
   o | 0008   47 45 54 3e 4a 53 4f 4e     GET>JSON        | o
   o | 0010   55 52 4c 3e 4e 45 58 54     URL>NEXT        | o
-    '---v---v---v---v---v---v---v---v---v---v---v---v---v'
+    '---v----v----v----v----v----v----v----v----v----v---'
 
 [INFO] PokéAPI species evolution | limit=1 offset=0
 [1/3] Loading species list...
@@ -823,6 +823,13 @@ at runtime. Use an isolated environment for installation.
   AW140-L01 remains applicable; AW150-F01 was closed. Evidence:
   `APIWeave-v150-Mint-7YZAFS.log`, SHA-256
   `0dd74a9d4e820c3a26a3abf75f793ea2391a0c4b94bcd4c60d6714f8905306e1`.
+- AgentVM: v1.6.0 verified on CPython 3.14.10 with Expat 2.9.0 and on
+  CPython 3.12.15 with Expat 2.8.5; each had 105 passing tests.
+- Linux Mint: v1.6.0 verified on CPython 3.12.3 with Expat 2.6.1, 102 passing
+  tests and three expected skips (`MINT_V160_VERIFICATION=PASS_WITH_LIMITATION`).
+  AW160-F01 is closed; AW140-L01 is retained. Accepted evidence:
+  `APIWeave-v160-Mint-JOuz0l.log`, SHA-256
+  `778d16c88ab6ef1c6bf820d873240fbecd7df711cb45cad691197ce2a1e8d63e`.
 - Python 3.10 is the intended minimum. Compatibility with 3.10 and 3.11 has
   not been verified for this release.
 

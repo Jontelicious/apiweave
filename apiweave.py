@@ -82,7 +82,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION:<40} | o
@@ -92,7 +92,7 @@ BANNER = f"""\
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
   o | 0008   47 45 54 3e 4a 53 4f 4e     GET>JSON        | o
   o | 0010   55 52 4c 3e 4e 45 58 54     URL>NEXT        | o
-    '---v---v---v---v---v---v---v---v---v---v---v---v---v'"""
+    '---v----v----v----v----v----v----v----v----v----v---'"""
 
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
