@@ -1,10 +1,14 @@
-"""Describe a local HTML document without loading any of its resources."""
+"""Inspect and export local HTML without loading any of its resources."""
 
+import csv
+import json
 import re
 import warnings
 from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
 from collections import Counter, defaultdict
 from copy import copy
+from io import StringIO
+from unicodedata import category
 
 import soupsieve
 from bs4 import BeautifulSoup, ParserRejectedMarkup, Tag, UnusualUsageWarning
@@ -18,6 +22,8 @@ CONTROL_CONTENTS = (*FIELDS, "option", "datalist", "output")
 TABLE_TEXT_SKIP = (*CONTROL_CONTENTS, "table")
 # shortcut: cap ancestor walks during copying; use a linear copy for deeper trees.
 MAX_SELECTOR_DEPTH = 256
+MAX_EXPORT_BYTES = 512 * 1024
+DECODING_WARNING = "Decoding warning: some bytes were replaced with U+FFFD."
 SEMANTIC_ELEMENTS = ("header", "nav", "main", "section", "article", "aside", "footer")
 COUNTED_TAGS = {
     "meta",
@@ -219,7 +225,7 @@ def report_lines(soup):
     yield f"Declared encoding: {display(declared_encoding(metadata))}"
     yield f"Detected encoding: {display(soup.original_encoding, '(unavailable)')}"
     if soup.contains_replacement_characters:
-        yield "Decoding warning: some bytes were replaced with U+FFFD."
+        yield DECODING_WARNING
     yield "Counts: " + " | ".join(f"{label}: {total}" for label, total, _ in counts)
     if any(total != shown for _, total, shown in counts):
         yield "Counts include elements inside form controls; detail sections omit them."
@@ -334,9 +340,9 @@ def cell_records(row):
             }
 
 
-def extracted_row_lines(row):
+def extracted_row_lines(cells):
     index = 0
-    for index, cell in enumerate(cell_records(row), 1):
+    for index, cell in enumerate(cells, 1):
         label = ", ".join(
             [cell["tag"]]
             + [
@@ -350,23 +356,28 @@ def extracted_row_lines(row):
         yield "    (no cells)"
 
 
-def extracted_table_lines(soup):
-    tables = (
+def html_tables(soup):
+    """Yield table elements in source order, nested tables included."""
+    return (
         node
         for node in report_nodes(soup)
         if isinstance(node, Tag) and node.name == "table"
     )
+
+
+def caption_text(table):
+    caption = table.find("caption", recursive=False)
+    return report_text(caption, TABLE_TEXT_SKIP) if caption is not None else None
+
+
+def extracted_table_lines(soup):
     table_index = 0
-    for table_index, table in enumerate(tables, 1):
-        caption = table.find("caption", recursive=False)
-        caption_text = (
-            report_text(caption, TABLE_TEXT_SKIP) if caption is not None else None
-        )
-        yield f"Table {table_index} | caption: {display(caption_text)}"
+    for table_index, table in enumerate(html_tables(soup), 1):
+        yield f"Table {table_index} | caption: {display(caption_text(table))}"
         row_index = 0
         for row_index, row in enumerate(table_rows(table), 1):
             yield f"  Row {row_index}:"
-            yield from extracted_row_lines(row)
+            yield from extracted_row_lines(cell_records(row))
         if not row_index:
             yield "  (no rows)"
     if not table_index:
@@ -375,7 +386,7 @@ def extracted_table_lines(soup):
 
 def extraction_lines(soup, selector, attribute):
     if soup.contains_replacement_characters:
-        yield "Decoding warning: some bytes were replaced with U+FFFD."
+        yield DECODING_WARNING
     if selector is None:
         yield "Source rows and cells; declared spans are not expanded."
         yield from extracted_table_lines(soup)
@@ -408,3 +419,165 @@ def extract_html(path, *, selector=None, attribute=None):
             "HTML or selector matching is nested too deeply."
         ) from None
     return overview + footer
+
+
+class ExportBuffer(StringIO):
+    def __init__(self):
+        super().__init__()
+        self.byte_count = 0
+
+    @property
+    def remaining(self):
+        return MAX_EXPORT_BYTES - self.byte_count
+
+    def write(self, text):
+        size = len(text) if text.isascii() else len(text.encode("utf-8"))
+        if self.byte_count + size > MAX_EXPORT_BYTES:
+            raise HTMLReaderError("HTML export exceeds the 512 KiB limit.")
+        self.byte_count += size
+        return super().write(text)
+
+    def fits(self, lower_bound):
+        """Reject early when even the lower bound cannot fit the budget.
+
+        Escaping and quoting never shrink text, so this never rejects an
+        export that would pass the exact check in write().
+        """
+        if lower_bound > self.remaining:
+            raise HTMLReaderError("HTML export exceeds the 512 KiB limit.")
+
+
+def json_array(items):
+    """Frame an array of already encoded items without collecting them."""
+    yield "["
+    for index, item in enumerate(items):
+        if index:
+            yield ","
+        yield from item
+    yield "]"
+
+
+def json_table(table, encode):
+    yield '{"caption":'
+    yield from encode(caption_text(table))
+    yield ',"rows":'
+    yield from json_array(
+        json_array(json_cell(cell, encode) for cell in cell_records(row))
+        for row in table_rows(table)
+    )
+    yield "}"
+
+
+def json_cell(cell, encode):
+    yield '{"tag":'
+    yield from encode(cell["tag"])
+    yield ',"text":'
+    yield from encode(cell["text"])
+    yield ',"colspan":'
+    yield from encode(cell["colspan"])
+    yield ',"rowspan":'
+    yield from encode(cell["rowspan"])
+    yield "}"
+
+
+def json_export(soup, output, selector, attribute):
+    raw_encode = json.JSONEncoder(separators=(",", ":")).iterencode
+
+    def encode(value):
+        # Escaping never shrinks text, so the UTF-8 length is a lower bound.
+        if isinstance(value, str):
+            output.fits(len(value.encode("utf-8")))
+        return raw_encode(value)
+
+    if selector is None:
+        yield '{"tables":'
+        yield from json_array(json_table(table, encode) for table in html_tables(soup))
+    else:
+        yield '{"attribute":'
+        yield from encode(attribute)
+        yield ',"matches":'
+        yield from json_array(
+            json_match(match, encode)
+            for match in selection_records(soup, selector, attribute)
+        )
+    yield "}\n"
+
+
+def json_match(match, encode):
+    yield '{"tag":'
+    yield from encode(match["tag"])
+    yield ',"value":'
+    yield from encode(match["value"])
+    yield "}"
+
+
+def csv_field(value):
+    first = value[:1]
+    if first and (
+        first in "=+-@＝＋－＠" or first.isspace() or category(first) in {"Cc", "Cf"}
+    ):
+        return "'" + value
+    return value
+
+
+def csv_table_rows(soup, output):
+    # shortcut: one plain grid; use JSON when table structure needs to be retained.
+    error = (
+        "Table CSV requires one non-empty rectangular table without declared spans; "
+        "use JSON for other tables."
+    )
+    tables = html_tables(soup)
+    table = next(tables, None)
+    if table is None or next(tables, None) is not None:
+        raise HTMLReaderError(error)
+
+    width = 0
+    for row in table_rows(table):
+        cells = [
+            cell
+            for cell in row.children
+            if isinstance(cell, Tag) and cell.name in ("th", "td")
+        ]
+        if not cells or (width and len(cells) != width):
+            # Reject irregular rows before reading any cell text.
+            raise HTMLReaderError(error)
+        width = len(cells)
+        values = []
+        row_size = 0
+        for cell in cells:
+            if cell.get("colspan") is not None or cell.get("rowspan") is not None:
+                raise HTMLReaderError(error)
+            text = report_text(cell, TABLE_TEXT_SKIP)
+            # Quotes and separators are added by the exact check on write().
+            size = len(text.encode("utf-8"))
+            if row_size + size > output.remaining:
+                raise HTMLReaderError("HTML export exceeds the 512 KiB limit.")
+            row_size += size + 3
+            values.append(text)
+        yield values
+    if not width:
+        raise HTMLReaderError(error)
+
+
+def csv_rows(soup, output, selector, attribute):
+    if selector is None:
+        yield from csv_table_rows(soup, output)
+        return
+    yield ("tag", "value", "missing_attribute")
+    for match in selection_records(soup, selector, attribute):
+        value = match["value"]
+        if value:
+            output.fits(len(value.encode("utf-8")))
+        yield (match["tag"], value or "", "true" if value is None else "false")
+
+
+def format_html_export(soup, output_format, *, selector=None, attribute=None):
+    with ExportBuffer() as output:
+        if output_format == "json":
+            for part in json_export(soup, output, selector, attribute):
+                output.write(part)
+        else:
+            writer = csv.writer(output, quoting=csv.QUOTE_ALL)
+            for row in csv_rows(soup, output, selector, attribute):
+                writer.writerow(csv_field(value) for value in row)
+        return output.getvalue()

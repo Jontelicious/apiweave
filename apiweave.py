@@ -21,7 +21,15 @@ from urllib.parse import urlencode, urlsplit
 import requests
 from urllib3.exceptions import ReadTimeoutError
 
-from html_reader import HTMLReaderError, compile_selector, extract_html, inspect_html
+from html_reader import (
+    DECODING_WARNING,
+    HTMLReaderError,
+    compile_selector,
+    extract_html,
+    format_html_export,
+    inspect_html,
+    load_html,
+)
 from openapi_reader import OpenAPIError, inspect_openapi
 from response_snapshot import (
     MAX_SNAPSHOT_BYTES,
@@ -72,7 +80,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION:<40} | o
@@ -501,7 +509,55 @@ def run_openapi(path, method=None, path_filter=None):
     return 0
 
 
-def run_html(path, *, selector=None, attribute=None, tables=False):
+def run_html_export(path, destination, output_format, selector, attribute):
+    try:
+        message = new_file_destination_error(destination)
+        if message is not None:
+            raise HTMLReaderError(message)
+        soup = load_html(path)
+        if soup.contains_replacement_characters:
+            report("[WARN]", DECODING_WARNING, YELLOW)
+        contents = format_html_export(
+            soup, output_format, selector=selector, attribute=attribute
+        )
+        publish_new_file(destination, contents, mode=0o600)
+    except HTMLReaderError as error:
+        message = str(error)
+    except FileExistsError:
+        message = "The destination already exists."
+    except OSError as error:
+        message = error.strerror or "Could not read the HTML or publish the export."
+    except RecursionError:
+        message = "HTML or selector matching is nested too deeply."
+    except UnicodeError:
+        message = "Could not encode the export as UTF-8."
+    else:
+        report(
+            "[ OK ]",
+            f"Saved HTML {output_format.upper()} to {str(destination)!a}",
+            GREEN,
+        )
+        return 0
+
+    report(
+        "[ERROR]",
+        f"Could not export {str(path)!a} to {str(destination)!a}: {message}",
+        RED,
+    )
+    return 1
+
+
+def run_html(
+    path,
+    *,
+    selector=None,
+    attribute=None,
+    tables=False,
+    output=None,
+    output_format=None,
+):
+    if output is not None:
+        return run_html_export(path, output, output_format, selector, attribute)
     heading = "OFFLINE HTML INSPECTION"
     try:
         if selector is not None or tables:
@@ -612,7 +668,7 @@ def format_request_json(body, operation):
     return data, output
 
 
-def snapshot_destination_error(path):
+def new_file_destination_error(path):
     try:
         if not path.parent.is_dir():
             return "The parent directory must exist."
@@ -747,7 +803,7 @@ def run_request(
     operation, *, query=None, param_names=(), request_body=None, save_response=None
 ):
     if save_response is not None:
-        message = snapshot_destination_error(save_response)
+        message = new_file_destination_error(save_response)
         if message is not None:
             report(
                 "[ERROR]",
@@ -857,6 +913,21 @@ def main(argv=None):
         action="count",
         default=argparse.SUPPRESS,
         help="Extract table rows and cells (requires --html; excludes --select)",
+    )
+    parser.add_argument(
+        "--output",
+        action="append",
+        type=file_path,
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Save HTML extraction to a new file (requires --format)",
+    )
+    parser.add_argument(
+        "--format",
+        action="append",
+        choices=("json", "csv"),
+        default=argparse.SUPPRESS,
+        help="HTML export format (table CSV contains cell text only)",
     )
     modes.add_argument(
         "--openapi",
@@ -974,14 +1045,15 @@ def main(argv=None):
         print(f"APIWeave {VERSION}")
         return 0
     html = args.get("html")
-    extraction_options = {"select", "attr", "tables"}
+    html_options = {"select", "attr", "tables", "output", "format"}
     selector = attribute = None
+    output = output_format = None
     tables = args.get("tables", 0)
     if html:
         if len(html) != 1:
             parser.usage_error("--html may be specified only once")
-        if args.keys() - extraction_options - {"html"}:
-            parser.usage_error("--html accepts only --select, --attr, or --tables")
+        if args.keys() - html_options - {"html"}:
+            parser.usage_error("--html accepts only HTML extraction and export options")
         selectors = args.get("select", ())
         attributes = args.get("attr", ())
         if len(selectors) > 1 or len(attributes) > 1 or tables > 1:
@@ -990,6 +1062,13 @@ def main(argv=None):
             parser.usage_error("--attr requires --select")
         if selectors and tables:
             parser.usage_error("--select and --tables cannot be combined")
+        outputs, formats = args.get("output", ()), args.get("format", ())
+        if outputs or formats:
+            if len(outputs) != 1 or len(formats) != 1:
+                parser.usage_error("Specify --output and --format together, once each")
+            if not selectors and not tables:
+                parser.usage_error("--output and --format require --select or --tables")
+            output, output_format = outputs[0], formats[0]
         if attributes:
             name = attributes[0]
             if (
@@ -1006,8 +1085,8 @@ def main(argv=None):
                 selector = compile_selector(selectors[0])
             except HTMLReaderError as error:
                 parser.usage_error(str(error))
-    elif extraction_options & args.keys():
-        parser.usage_error("--select, --attr, and --tables require --html")
+    elif html_options & args.keys():
+        parser.usage_error("HTML extraction and export options require --html")
     openapi = args.get("openapi")
     if openapi is not None and len(openapi) > 1:
         parser.usage_error("--openapi may be specified only once")
@@ -1096,7 +1175,12 @@ def main(argv=None):
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
     if html:
         return run_html(
-            html[0], selector=selector, attribute=attribute, tables=bool(tables)
+            html[0],
+            selector=selector,
+            attribute=attribute,
+            tables=bool(tables),
+            output=output,
+            output_format=output_format,
         )
     if openapi is not None:
         return run_openapi(openapi, openapi_method, openapi_path)

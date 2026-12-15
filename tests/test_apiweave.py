@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import ssl
@@ -1958,7 +1959,7 @@ class HtmlExtractionTests(unittest.TestCase):
         self.assertEqual(run_cli("--h"), (status, stdout, stderr))
         for flag in ("--select SELECTOR", "--attr ATTRIBUTE", "--tables"):
             self.assertIn(flag, stdout)
-        self.assertEqual(run_cli("--v"), (0, "APIWeave 1.2.0\n", ""))
+        self.assertEqual(run_cli("--v"), (0, "APIWeave 1.3.0\n", ""))
         self.path.write_bytes(b"<title>Example</title>")
         self.assertEqual(run_cli("--ht", str(self.path)), self.extract())
         for flag in ("--s", "--sa", "--save-response"):
@@ -1978,6 +1979,324 @@ class HtmlExtractionTests(unittest.TestCase):
         )
         self.assertEqual((status, stdout), (2, ""))
         self.assertIn("--save-response may be specified only once", stderr)
+
+
+class HtmlExportTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.html = self.directory / "page.html"
+
+    def export(self, destination, output_format, *options):
+        return run_cli(
+            "--html",
+            str(self.html),
+            *options,
+            "--output",
+            str(destination),
+            "--format",
+            output_format,
+        )
+
+    def test_selector_exports_complete_values_offline(self):
+        value = "é" * 200
+        data = (
+            '<meta charset="utf-8"><output><a href="/private">Hidden</a></output>'
+            f'<a href="{value}">Long</a><a href="">Empty</a><a>Missing</a>'
+            '<img src="https://example.invalid/fixture.png">'
+        ).encode()
+        self.html.write_bytes(data)
+        before = self.html.stat().st_mtime_ns
+        json_path = self.directory / "links.json"
+        csv_path = self.directory / "links.csv"
+        with (
+            patch("socket.socket", side_effect=AssertionError("Unexpected network")),
+            patch("socket.getaddrinfo", side_effect=AssertionError("Unexpected DNS")),
+        ):
+            for path, fmt in ((json_path, "json"), (csv_path, "csv")):
+                status, stdout, stderr = self.export(
+                    path, fmt, "--select", "a", "--attr", "href"
+                )
+                self.assertEqual((status, stdout), (0, ""))
+                self.assertIn(f"to {str(path)!a}", stderr)
+                self.assertEqual(S_IMODE(path.stat().st_mode) & 0o077, 0)
+        self.assertEqual(
+            json.loads(json_path.read_bytes()),
+            {
+                "attribute": "href",
+                "matches": [{"tag": "a", "value": text} for text in (value, "", None)],
+            },
+        )
+        with csv_path.open(encoding="utf-8", newline="") as file:
+            self.assertEqual(
+                list(csv.reader(file)),
+                [
+                    ["tag", "value", "missing_attribute"],
+                    ["a", value, "false"],
+                    ["a", "", "false"],
+                    ["a", "", "true"],
+                ],
+            )
+        self.assertEqual(
+            (self.html.read_bytes(), self.html.stat().st_mtime_ns), (data, before)
+        )
+
+    def test_empty_exports(self):
+        self.html.write_bytes(b"<p>Fixture")
+        for name, fmt, options, expected in (
+            (
+                "matches.json",
+                "json",
+                ("--select", "h1"),
+                b'{"attribute":null,"matches":[]}\n',
+            ),
+            (
+                "matches.csv",
+                "csv",
+                ("--select", "h1"),
+                b'"tag","value","missing_attribute"\r\n',
+            ),
+            ("tables.json", "json", ("--tables",), b'{"tables":[]}\n'),
+        ):
+            with self.subTest(name=name):
+                path = self.directory / name
+                status, stdout, _ = self.export(path, fmt, *options)
+                self.assertEqual((status, stdout), (0, ""))
+                self.assertEqual(path.read_bytes(), expected)
+
+    def test_csv_fields_are_guarded_without_changing_json(self):
+        values = (
+            "=1+1",
+            " \t+1",
+            "\r\n-1",
+            "\u200b＠x",
+            "\x1b@x",
+            "＝1",
+            'word,"x"\n=1',
+        )
+        self.html.write_text(
+            '<meta charset="utf-8">'
+            + "".join(f"<p data-value='{value}'></p>" for value in values),
+            encoding="utf-8",
+        )
+        options = ("--select", "p", "--attr", "data-value")
+        for fmt in ("csv", "json"):
+            path = self.directory / f"values.{fmt}"
+            status, stdout, _ = self.export(path, fmt, *options)
+            self.assertEqual((status, stdout), (0, ""))
+            if fmt == "csv":
+                with path.open(encoding="utf-8", newline="") as file:
+                    rows = list(csv.reader(file))[1:]
+                self.assertEqual(
+                    [row[1] for row in rows],
+                    ["'" + value for value in values[:-1]] + [values[-1]],
+                )
+            else:
+                matches = json.loads(path.read_bytes())["matches"]
+                self.assertEqual([match["value"] for match in matches], list(values))
+
+    def test_tables_keep_structure_in_json(self):
+        self.html.write_bytes(
+            b"<table><caption>Outer</caption><tr><th colspan='2'>Head</th></tr>"
+            b"<tr></tr><tr><td rowspan='0'>Text<button>Hidden</button>"
+            b"<table><tr><td>Inner</td></tr></table></td><td></td></tr></table>"
+        )
+        path = self.directory / "tables.json"
+        status, stdout, _ = self.export(path, "json", "--tables")
+        self.assertEqual((status, stdout), (0, ""))
+        outer, inner = json.loads(path.read_bytes())["tables"]
+        self.assertEqual((outer["caption"], inner["caption"]), ("Outer", None))
+        head, empty, data = outer["rows"]
+        self.assertEqual(
+            head, [{"tag": "th", "text": "Head", "colspan": "2", "rowspan": None}]
+        )
+        self.assertEqual(empty, [])
+        self.assertEqual(
+            data,
+            [
+                {"tag": "td", "text": "Text", "colspan": None, "rowspan": "0"},
+                {"tag": "td", "text": "", "colspan": None, "rowspan": None},
+            ],
+        )
+        self.assertEqual(
+            inner["rows"],
+            [[{"tag": "td", "text": "Inner", "colspan": None, "rowspan": None}]],
+        )
+
+    def test_table_csv_requires_one_nonempty_unspanned_grid(self):
+        path = self.directory / "books.csv"
+        self.html.write_bytes(
+            b"<table><caption>Books</caption><tr><th>Title</th><th>Shelf</th></tr>"
+            b"<tr><td>=1+1</td><td></td></tr></table>"
+        )
+        status, stdout, _ = self.export(path, "csv", "--tables")
+        self.assertEqual((status, stdout), (0, ""))
+        self.assertEqual(path.read_bytes(), b'"Title","Shelf"\r\n"\'=1+1",""\r\n')
+        rejected = self.directory / "rejected.csv"
+        for html in (
+            b"<p>No tables</p>",
+            b"<table></table>",
+            b"<table><tr></tr></table>",
+            b"<table><tr><td>A</td></tr><tr><td>B</td><td>C</td></tr></table>",
+            b"<table><tr><td colspan='1'>A</td></tr></table>",
+            b"<table><tr><td><table><tr><td>A</td></tr></table></td></tr></table>",
+        ):
+            with self.subTest(html=html):
+                self.html.write_bytes(html)
+                status, stdout, stderr = self.export(rejected, "csv", "--tables")
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn("use JSON", stderr)
+                self.assertFalse(rejected.exists())
+
+    def test_export_byte_limit_counts_complete_utf8(self):
+        for fmt, overhead in (
+            (
+                "json",
+                b'{"attribute":"title","matches":[{"tag":"p","value":"\\u00e9"}]}\n',
+            ),
+            (
+                "csv",
+                '"tag","value","missing_attribute"\r\n"p","é","false"\r\n'.encode(),
+            ),
+        ):
+            with self.subTest(format=fmt):
+                limit = 512 * 1024
+                value = "é" + "x" * (limit - len(overhead))
+                for extra, expected in (("", 0), ("x", 1)):
+                    self.html.write_text(
+                        f'<meta charset="utf-8"><p title="{value}{extra}"></p>',
+                        encoding="utf-8",
+                    )
+                    path = self.directory / f"limit-{expected}.{fmt}"
+                    status, stdout, stderr = self.export(
+                        path, fmt, "--select", "p", "--attr", "title"
+                    )
+                    self.assertEqual((status, stdout), (expected, ""))
+                    if expected:
+                        self.assertIn("exceeds the 512 KiB limit", stderr)
+                        self.assertFalse(path.exists())
+                    else:
+                        self.assertEqual(path.stat().st_size, limit)
+
+    def test_oversized_selector_value_is_not_serialized(self):
+        value = "=" + "x" * 128
+        self.html.write_text(f'<p title="{value}"></p>', encoding="utf-8")
+        options = ("--select", "p", "--attr", "title")
+        encode = json.JSONEncoder.iterencode
+
+        def encode_small(encoder, record):
+            self.assertNotEqual(record, {"tag": "p", "value": value})
+            return encode(encoder, record)
+
+        writer = Mock()
+        with (
+            patch("html_reader.MAX_EXPORT_BYTES", 128),
+            patch.object(
+                json.JSONEncoder, "iterencode", autospec=True, side_effect=encode_small
+            ),
+            patch("html_reader.csv.writer", return_value=writer),
+        ):
+            for fmt in ("json", "csv"):
+                with self.subTest(format=fmt):
+                    path = self.directory / f"oversized.{fmt}"
+                    status, stdout, stderr = self.export(path, fmt, *options)
+                    self.assertEqual((status, stdout), (1, ""))
+                    self.assertIn("exceeds the 512 KiB limit", stderr)
+                    self.assertFalse(path.exists())
+        writer.writerow.assert_called_once()
+
+    def test_table_csv_stops_collecting_cells_at_width_or_size_limit(self):
+        report_text = html_reader.report_text
+
+        def read_cell(tag, *args):
+            self.assertNotEqual(tag.string, "Do not read")
+            return report_text(tag, *args)
+
+        for rows, message in (
+            (b"<tr><td>First</td></tr><tr><td>A</td><td>B</td>", "use JSON"),
+            (b"<tr><td>" + b"x" * 32 + b"</td><td>" + b"y" * 32 + b"</td>", "exceeds"),
+        ):
+            with self.subTest(message=message):
+                self.html.write_bytes(
+                    b"<table>" + rows + b"<td>Do not read</td></tr></table>"
+                )
+                path = self.directory / "rejected.csv"
+                with (
+                    patch("html_reader.MAX_EXPORT_BYTES", 64),
+                    patch("html_reader.report_text", side_effect=read_cell),
+                ):
+                    status, stdout, stderr = self.export(path, "csv", "--tables")
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn(message, stderr)
+                self.assertFalse(path.exists())
+
+    def test_export_does_not_replace_paths_and_cleans_up_on_failure(self):
+        self.html.write_bytes(b"<p>Fixture")
+        existing = self.directory / "existing\n\x1b.json"
+        existing.write_bytes(b"untouched")
+        link = self.directory / "link.json"
+        link.symlink_to("missing.json")
+        for path in (existing, link, self.html):
+            status, stdout, stderr = self.export(path, "json", "--select", "p")
+            self.assertEqual((status, stdout), (1, ""))
+            self.assertIn("destination already exists", stderr)
+            self.assertNotIn("\x1b", stderr)
+        self.assertEqual(existing.read_bytes(), b"untouched")
+        self.assertEqual(link.readlink(), Path("missing.json"))
+        self.assertEqual(self.html.read_bytes(), b"<p>Fixture")
+        failed = self.directory / "failed.json"
+        with patch.object(Path, "hardlink_to", side_effect=OSError("private detail")):
+            status, stdout, stderr = self.export(failed, "json", "--select", "p")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertNotIn("private detail", stderr)
+        self.assertEqual(set(self.directory.iterdir()), {existing, link, self.html})
+
+    def test_export_usage_errors_precede_file_access(self):
+        html = ("--html", str(self.html))
+        output = ("--output", str(self.directory / "out.json"))
+        fmt = ("--format", "json")
+        select = ("--select", "p")
+        with patch("apiweave.load_html") as load:
+            for args in (
+                output + fmt,
+                ("--request", "postman-echo") + output + fmt,
+                html + output + fmt,
+                html + select + output,
+                html + select + fmt,
+                html + select + output + output + fmt,
+                html + select + output + fmt + fmt,
+                html + select + output + ("--format", "unsupported"),
+                html + select + output + fmt + ("--export-json", "poke.json"),
+            ):
+                with self.subTest(args=args):
+                    status, stdout, stderr = run_cli(*args)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("error:", stderr)
+                    self.assertNotIn("unsupported", stderr)
+            load.assert_not_called()
+        for flag in ("--e", "--export", "--export-json"):
+            with patch("apiweave.run_pokeapi", return_value=0) as run:
+                self.assertEqual(run_cli(flag, "poke.json")[0], 0)
+                self.assertEqual(run.call_args.kwargs["export_json"], Path("poke.json"))
+
+    def test_export_reports_decoding_replacements(self):
+        self.html.write_bytes(b"<meta charset=utf-8><title>\x81</title>")
+        path = self.directory / "decoded.json"
+        with (
+            patch("bs4.dammit._chardet_dammit", return_value=None),
+            self.assertLogs("bs4.dammit", "WARNING"),
+        ):
+            status, stdout, stderr = self.export(path, "json", "--select", "title")
+        self.assertEqual((status, stdout), (0, ""))
+        self.assertIn("Decoding warning: some bytes were replaced with U+FFFD.", stderr)
+        self.assertEqual(
+            json.loads(path.read_bytes()),
+            {
+                "attribute": None,
+                "matches": [{"tag": "title", "value": "\ufffd"}],
+            },
+        )
 
 
 class ExistingModeTests(unittest.TestCase):

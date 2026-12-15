@@ -1,4 +1,4 @@
-# APIWeave v1.2.0
+# APIWeave v1.3.0
 
 **API & Web Data Inspection Toolkit**
 
@@ -16,7 +16,7 @@ demonstrates a live request chain by displaying a Pokémon's evolution family.
   filtering.
 - Offline inspection and comparison of `apiweave-response-v1` response
   snapshots, including snapshots from earlier APIWeave versions.
-- Offline inspection and structured extraction from local HTML documents.
+- Offline HTML inspection and structured extraction with JSON and CSV export.
 - Two direct runtime dependencies: `requests` and `beautifulsoup4`.
 
 ## Assignment and status
@@ -90,8 +90,10 @@ python apiweave.py --help
 - `--select SELECTOR`: extract text from CSS matches in the HTML document.
 - `--attr ATTRIBUTE`: with `--select`, extract one named attribute instead of text.
 - `--tables`: extract table rows and cells. Use with `--html` instead of `--select`.
+- `--output FILE --format json|csv`: export HTML extraction to a new file.
+  Requires `--html` with `--select` or `--tables`.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
-- `--version`: print `APIWeave 1.2.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.3.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -162,7 +164,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.2.0                                    | o
+  o | APIWeave v1.3.0                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
@@ -510,6 +512,54 @@ table or of one of its direct `thead`, `tbody`, or `tfoot` groups.
 Extraction uses the same local-only behavior and file and report limits as
 inspection. Report truncation is marked and still exits `0`.
 
+### Export HTML extraction
+
+```bash
+python apiweave.py --html examples/page.html --select 'main h2' --output headings.json --format json
+python apiweave.py --html examples/page.html --select 'nav a' --attr href --output links.csv --format csv
+python apiweave.py --html examples/page.html --tables --output tables.json --format json
+python apiweave.py --html examples/page.html --tables --output books.csv --format csv
+```
+
+Specify both `--output` and `--format` once. The format is explicit; filename
+extensions are not used to select it. Export leaves stdout empty. Status,
+decoding warnings, and errors go to stderr. Without the export options, the
+normal terminal report appears.
+
+- **Selector JSON:** `attribute` is the attribute requested or `null` for text
+  extraction. `matches` lists `tag` and `value` in document order. A missing
+  attribute is `null`; an empty value is `""`. No matches gives an empty list.
+- **Selector CSV:** columns are `tag`, `value`, and `missing_attribute`. An
+  empty value has `missing_attribute=false`; a missing attribute has a blank
+  value and `missing_attribute=true`. No matches gives just the header.
+- **Table JSON:** `tables` lists tables in source order, including nested
+  tables as separate entries. Each has a `caption` and `rows`; each row is
+  an array of cells with `tag` (`th` or `td`), `text`, `colspan`, and `rowspan`.
+  Undeclared captions and spans are `null`; declared spans stay as strings.
+  Empty and uneven rows are preserved. No tables gives an empty list.
+- **Table CSV:** one CSV row per source row. It contains cell text only, with
+  no added header or caption and no cell types. Exactly one table is required,
+  with at least one row, the same nonzero cell count in every row, and no
+  declared spans. Empty cells are allowed. Use JSON for multiple or nested
+  tables, irregular rows, spans, or structural metadata.
+
+CSV uses UTF-8, comma separators, CRLF line endings, and quoted fields. To
+reduce spreadsheet formula injection, every field starting with `=`, `+`,
+`-`, `@`, their full-width variants, whitespace, or a control or format
+character gets a leading apostrophe. Other characters are kept. Spreadsheet
+importers may show or strip the apostrophe, auto-convert values, or change
+their treatment on re-save. Import untrusted CSV as text if the importer
+supports it. JSON preserves extracted values without this transformation.
+
+The complete UTF-8 file, including syntax and line endings, must fit in
+512 KiB. Export uses full extracted values instead of shortened terminal
+previews. An oversized export, unsupported table CSV, or a write failure
+exits `1` without publishing a partial file. The destination must be new,
+with an existing parent directory on a filesystem that supports hard links.
+Existing files and symlinks are never replaced. Exported files have mode
+`0600` or stricter. Export uses the same offline extraction rules, including
+control exclusion and the selector depth limit.
+
 ## How the requests depend on each other
 
 1. Request `https://pokeapi.co/api/v2/pokemon-species/` with `limit` and `offset`.
@@ -569,8 +619,8 @@ The virtual environment, Ruff, and the test suite are not needed to run APIWeave
 
 ## Python compatibility
 
-- AgentVM: CPython 3.14.10 — verified for this release.
-- Linux Mint: CPython 3.12.3 — verified for v1.0.0.
+- AgentVM: v1.3.0 regression suite verified on CPython 3.14.10.
+- Linux Mint: v1.2.0 verified on CPython 3.12.3. v1.3.0 verification is pending.
 - Python 3.10 is the intended minimum. Compatibility with 3.10 and 3.11 has
   not been verified for this release.
 
