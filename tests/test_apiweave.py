@@ -3,6 +3,7 @@ import itertools
 import json
 import os
 import ssl
+import subprocess
 import sys
 import unittest
 from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
@@ -19,6 +20,7 @@ from bs4 import ParserRejectedMarkup
 
 import apiweave
 import html_reader
+import response_snapshot
 
 
 class Terminal(StringIO):
@@ -823,6 +825,504 @@ class RequestModeTests(unittest.TestCase):
             self.assertNotIn(char, plain[1] + plain[2])
 
 
+class JsonInspectionTests(unittest.TestCase):
+    """Exercise JSON contracts with synthetic files and fail-on-network guards."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.path = self.directory / "document.json"
+        self.examples = Path(__file__).resolve().parents[1] / "examples"
+        for target in (
+            "apiweave.HTTPSConnection",
+            "apiweave.request_tls_context",
+            "apiweave.requests.Session",
+            "apiweave.run_pokeapi",
+            "apiweave.run_request",
+            "socket.socket",
+            "socket.getaddrinfo",
+        ):
+            patcher = patch(target, side_effect=AssertionError("Unexpected network"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def inspect(self, value, *options):
+        self.path.write_text(json.dumps(value), encoding="utf-8")
+        original = self.path.read_bytes()
+        result = run_cli("--read-json", str(self.path), *options)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.directory.iterdir()), [self.path])
+        return result
+
+    def test_all_root_types_and_empty_containers(self):
+        for value, expected in (
+            ({}, "object (0 fields)"),
+            ([], "array (0 items)"),
+            ({"key": None}, "object (1 fields)"),
+            ([False], "array (1 items)"),
+            ("fixture-secret", "string"),
+            ("", "string"),
+            (17, "number"),
+            (1.25, "number"),
+            (True, "boolean"),
+            (False, "boolean"),
+            (None, "null"),
+        ):
+            with self.subTest(value=value):
+                status, stdout, stderr = self.inspect(value)
+                self.assertEqual(status, 0)
+                self.assertIn(f"Root: {expected}\n", stdout)
+                self.assertIn('Selected path: ""\n', stdout)
+                self.assertNotIn("fixture-secret", stdout + stderr)
+                self.assertNotIn("[ERROR]", stderr)
+
+    def test_tree_types_sizes_order_and_default_depth(self):
+        status, stdout, _ = self.inspect(
+            {"z": None, "data": [{"name": "fixture-secret"}, []]}
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            stdout,
+            'OFFLINE JSON INSPECTION\nSelected path: ""\n'
+            "Root: object (2 fields)\n"
+            '  "/data": array (2 items)\n'
+            '    "/data/0": object (1 fields)\n'
+            "      ... (depth limit; 1 children not shown)\n"
+            '    "/data/1": array (0 items)\n'
+            '  "/z": null\n',
+        )
+
+    def test_pointer_resolution_escapes_empty_and_numeric_keys(self):
+        value = {
+            "data": [{"name": "fixture-secret"}],
+            "a/b": {"~": {"": True}},
+            "": {"": None},
+            "0": "fixture-secret",
+            "01": [],
+            "~1": 42,
+            "%2F": False,
+        }
+        for text, expected in (
+            ("", "object (7 fields)"),
+            ("/data", "array (1 items)"),
+            ("/data/0/name", "string"),
+            ("/a~1b/~0/", "boolean"),
+            ("/", "object (1 fields)"),
+            ("//", "null"),
+            ("/0", "string"),
+            ("/01", "array (0 items)"),
+            ("/~01", "number"),
+            ("/%2F", "boolean"),
+        ):
+            with self.subTest(pointer=text):
+                status, stdout, stderr = self.inspect(
+                    value, "--json-path", text, "--depth", "0"
+                )
+                self.assertEqual(status, 0)
+                self.assertIn(f"Root: {expected}\n", stdout)
+                self.assertIn(
+                    f"Selected path: {json.dumps(text, ensure_ascii=True)}\n", stdout
+                )
+                self.assertNotIn("fixture-secret", stdout + stderr)
+
+    def test_invalid_pointer_syntax_fails_before_reading(self):
+        with patch("apiweave.load_json") as load:
+            for text in ("data", "#/data", "~0", "/~", "/~2", "/~~0", "/~\n"):
+                with self.subTest(pointer=text):
+                    status, stdout, stderr = run_cli(
+                        "--read-json", str(self.path), "--json-path", text
+                    )
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("JSON Pointer", stderr)
+                    self.assertNotIn("\n/~", stderr)
+            load.assert_not_called()
+
+    def test_unresolved_pointers_are_document_errors(self):
+        for text in (
+            "/missing",
+            "/data/1",
+            "/data/-1",
+            "/data/01",
+            "/data/+0",
+            "/data/-",
+            "/data/",
+            "/data/١",
+            "/data/" + "9" * 5000,
+            "/data/0/child",
+            "/empty/0",
+        ):
+            with self.subTest(pointer=text[:40]):
+                status, stdout, stderr = self.inspect(
+                    {"data": [None], "empty": []}, "--json-path", text
+                )
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn("JSON Pointer does not resolve", stderr)
+
+    def test_display_depth_boundaries_and_relative_selection(self):
+        value = {"data": [{"child": {"leaf": "fixture-secret"}}], "empty": []}
+        for depth in (0, 1, 2, 3, 10):
+            with self.subTest(depth=depth):
+                status, stdout, _ = self.inspect(value, "--depth", str(depth))
+                self.assertEqual(status, 0)
+                self.assertEqual('"/data":' in stdout, depth >= 1)
+                self.assertEqual('"/data/0":' in stdout, depth >= 2)
+                self.assertEqual('"/data/0/child":' in stdout, depth >= 3)
+                self.assertEqual('"/data/0/child/leaf":' in stdout, depth >= 4)
+                self.assertEqual("depth limit" in stdout, depth < 4)
+        status, stdout, _ = self.inspect(
+            value, "--json-path", "/data/0", "--depth", "1"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn('  "/data/0/child": object (1 fields)\n', stdout)
+        self.assertNotIn('"/data/0/child/leaf"', stdout)
+        self.assertNotIn("fixture-secret", stdout)
+
+    def test_invalid_and_repeated_options_precede_file_access(self):
+        base = ("--read-json", str(self.path))
+        cases = [
+            ("--read-json",),
+            base + base,
+            base + ("--json-path",),
+            base + ("--json-path", "", "--json-path", ""),
+            base + ("--depth",),
+            base + ("--depth", "1", "--depth", "2"),
+            base + ("--depth", "-1"),
+            base + ("--depth", "11"),
+            base + ("--depth", "fixture-secret"),
+            ("--read-json", "fixture\0secret"),
+            ("--json-path", ""),
+            ("--depth", "0"),
+        ]
+        for extra in (
+            ("--read-response", "snapshot.json"),
+            ("--rea", "snapshot.json"),
+            ("--compare-responses", "a", "b"),
+            ("--request", "postman-echo"),
+            ("--openapi", "spec.json"),
+            ("--html", "page.html"),
+            ("--metadata", "robots", "robots.txt"),
+            ("--limit", "1"),
+            ("--offset", "0"),
+            ("--inspect",),
+            ("--export-json", "out.json"),
+            ("--json", "{}"),
+            ("--param", "topic=test"),
+            ("--save-response", "out.json"),
+            ("--select", "p"),
+            ("--openapi-method", "GET"),
+            ("--version",),
+        ):
+            cases.append(base + extra)
+        for mode in (
+            ("--compare-responses", "a", "b"),
+            ("--request", "postman-echo"),
+            ("--openapi", "spec.json"),
+            ("--html", "page.html"),
+            ("--metadata", "robots", "robots.txt"),
+            ("--version",),
+        ):
+            cases.extend(
+                mode + option for option in (("--json-path", ""), ("--depth", "1"))
+            )
+        with (
+            patch("apiweave.load_json") as load_json,
+            patch("apiweave.load_snapshot") as load_snapshot,
+        ):
+            for args in cases:
+                with self.subTest(args=args):
+                    status, stdout, stderr = run_cli(*args)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("error:", stderr)
+                    self.assertNotIn("fixture-secret", stderr)
+                    self.assertNotIn("\0", stderr)
+            load_json.assert_not_called()
+            load_snapshot.assert_not_called()
+
+    def test_strict_json_errors_are_sanitized(self):
+        for data, message in (
+            (b'{"fixture-secret":', "valid UTF-8 JSON"),
+            (b"\xff", "valid UTF-8 JSON"),
+            (BOM_UTF8 + b"{}", "valid UTF-8 JSON"),
+            ("{}".encode("utf-16"), "valid UTF-8 JSON"),
+            (b'{"a":1,"\\u0061":2}', "Duplicate JSON object key."),
+            (b'{"ok":0,"nested":{"a":1,"a":2}}', "Duplicate JSON object key."),
+            (b"NaN", "JSON numbers must be finite."),
+            (b"Infinity", "JSON numbers must be finite."),
+            (b"-Infinity", "JSON numbers must be finite."),
+            (b"1e9999", "JSON numbers must be finite."),
+            (b"-1e9999", "JSON numbers must be finite."),
+            (b"01", "valid UTF-8 JSON"),
+        ):
+            with self.subTest(data=data):
+                self.path.write_bytes(data)
+                status, stdout, stderr = run_cli(
+                    "--read-json", str(self.path), "--depth", "0"
+                )
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn(message, stderr)
+                self.assertNotIn("fixture-secret", stderr)
+                self.assertEqual(self.path.read_bytes(), data)
+
+    def test_input_size_exact_boundary(self):
+        limit = response_snapshot.MAX_SNAPSHOT_BYTES
+        data = b'"' + b"x" * (limit - 2) + b'"'
+        for contents, expected in ((data, 0), (data + b" ", 1)):
+            self.path.write_bytes(contents)
+            status, stdout, stderr = run_cli("--read-json", str(self.path))
+            self.assertEqual(status, expected)
+            if expected:
+                self.assertEqual(stdout, "")
+                self.assertIn("512 KiB size limit", stderr)
+            else:
+                self.assertIn("Root: string\n", stdout)
+                self.assertLess(len(stdout), 200)
+
+    def test_input_depth_is_independent_of_display_and_navigation(self):
+        for depth in (512, 513, 1500):
+            data = (
+                b'{"ok":null,"deep":'
+                + b"[" * (depth - 1)
+                + b"0"
+                + b"]" * (depth - 1)
+                + b"}"
+            )
+            self.path.write_bytes(data)
+            status, stdout, stderr = run_cli(
+                "--read-json", str(self.path), "--json-path", "/ok", "--depth", "0"
+            )
+            self.assertEqual(status, 0 if depth == 512 else 1)
+            if depth == 512:
+                self.assertIn("Root: null\n", stdout)
+            else:
+                self.assertEqual(stdout, "")
+                self.assertIn("JSON document is nested too deeply.", stderr)
+
+    def test_special_missing_and_unreadable_files(self):
+        os.mkfifo(self.path)
+        for path, message in (
+            (self.path, "Expected a regular local file."),
+            (self.directory, "Expected a regular local file."),
+            (self.directory / "missing.json", "Could not read the JSON file."),
+        ):
+            status, stdout, stderr = run_cli("--read-json", str(path))
+            self.assertEqual((status, stdout), (1, ""))
+            self.assertIn(message, stderr)
+        with patch("response_snapshot.read_local_bytes", side_effect=PermissionError()):
+            status, stdout, stderr = run_cli("--read-json", str(self.path))
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("Could not read the JSON file.", stderr)
+
+    def test_terminal_safety_in_field_paths_values_and_errors(self):
+        key = "line\n\x1b[31m\u202eé/\ud800"
+        status, stdout, stderr = self.inspect(
+            {key: "fixture-secret"}, "--json-path", "/" + key.replace("/", "~1")
+        )
+        self.assertEqual(status, 0)
+        self.assertTrue(stdout.isascii())
+        self.assertNotIn("\x1b", stdout + stderr)
+        self.assertNotIn("\u202e", stdout + stderr)
+        self.assertIn("\\u001b", stdout)
+        self.assertIn("\\ud800", stdout)
+        self.assertNotIn("fixture-secret", stdout + stderr)
+        status, stdout, stderr = run_cli("--read-json", "missing\n\x1bfixture-secret")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertNotIn("\x1b", stderr)
+        self.assertNotIn("fixture-secret", stderr)
+
+    def test_report_limit_marks_truncation_and_stops_rendering(self):
+        value = {f"field{i:05}": None for i in range(12000)}
+        status, stdout, _ = self.inspect(value)
+        self.assertEqual(status, 0)
+        self.assertTrue(stdout.endswith(response_snapshot.TRUNCATION_NOTICE + "\n"))
+        self.assertLessEqual(len(stdout.encode("utf-8")), 256 * 1024)
+        self.assertNotIn('"/field11999"', stdout)
+        original = response_snapshot.pointer
+        with (
+            patch("response_snapshot.MAX_REPORT_BYTES", 400),
+            patch("response_snapshot.pointer", wraps=original) as render,
+        ):
+            status, stdout, _ = self.inspect(value)
+        self.assertEqual(status, 0)
+        self.assertLess(render.call_count, 30)
+        self.assertLessEqual(len(stdout.encode("utf-8")), 400)
+        status, stdout, _ = self.inspect({"é" * 80000: 0})
+        self.assertEqual(status, 0)
+        self.assertIn(response_snapshot.TRUNCATION_NOTICE, stdout)
+        self.assertLessEqual(len(stdout.encode("utf-8")), 256 * 1024)
+
+    def test_snapshot_navigation_is_relative_to_response(self):
+        source = self.examples / "response-before.json"
+        original = source.read_bytes()
+        status, stdout, _ = run_cli(
+            "--read-response", str(source), "--json-path", "/items/0", "--depth", "1"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn('operation: "postman-echo"\n', stdout)
+        self.assertIn('Selected path: "/items/0"\nRoot: object (2 fields)\n', stdout)
+        self.assertIn('  "/items/0/name": string\n', stdout)
+        self.assertNotIn("alpha", stdout)
+        status, stdout, stderr = run_cli(
+            "--read-response", str(source), "--json-path", "/response"
+        )
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("does not resolve", stderr)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_snapshot_empty_pointer_is_not_absent(self):
+        source = str(self.examples / "response-before.json")
+        status, legacy, _ = run_cli("--read-response", source)
+        self.assertEqual(status, 0)
+        status, selected, _ = run_cli("--read-response", source, "--json-path", "")
+        self.assertEqual(status, 0)
+        self.assertNotIn("Selected path:", legacy)
+        self.assertIn('Selected path: ""\n', selected)
+        self.assertNotIn('"/items/0"', legacy)
+        self.assertIn('"/items/0"', selected)
+        status, shallow, _ = run_cli("--read-response", source, "--depth", "0")
+        self.assertEqual(status, 0)
+        self.assertIn("depth limit; 4 children not shown", shallow)
+        self.assertNotIn('"/items"', shallow)
+
+    def test_snapshot_validation_messages_and_response_depth_remain_unchanged(self):
+        snapshot = json.loads((self.examples / "response-before.json").read_bytes())
+        for depth in (512, 513):
+            response = "[" * depth + "0" + "]" * depth
+            data = (
+                json.dumps({**snapshot, "response": None})
+                .replace("null}", response + "}")
+                .encode()
+            )
+            self.path.write_bytes(data)
+            status, stdout, stderr = run_cli(
+                "--read-response", str(self.path), "--depth", "0"
+            )
+            self.assertEqual(status, 0 if depth == 512 else 1)
+            if depth == 513:
+                self.assertEqual(stdout, "")
+                self.assertIn("FILE: Snapshot response is nested too deeply.\n", stderr)
+        self.path.write_bytes(b'{"fixture-secret":')
+        status, stdout, stderr = run_cli("--read-response", str(self.path))
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("FILE: Snapshot must contain valid UTF-8 JSON.\n", stderr)
+
+    def test_snapshot_legacy_example_reports_are_exact(self):
+        before = str(self.examples / "response-before.json")
+        after = str(self.examples / "response-after.json")
+        status, stdout, _ = run_cli("--read-response", before)
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            stdout,
+            'OFFLINE RESPONSE SNAPSHOT\noperation: "postman-echo"\n'
+            'apiweave_version: "1.0.0"\nsource: "HTTP"\nmethod: "GET"\n'
+            'status: 200\nreason: "OK"\nmedia_type: "application/json"\n'
+            "duration_ms: 180\ndecoded_bytes: 118\nResponse structure:\n"
+            'Root: object (4 fields)\n  "/items": array\n  "/page": number\n'
+            '  "/service": string\n  "/total": number\n',
+        )
+        status, stdout, _ = run_cli("--compare-responses", before, after)
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            stdout,
+            "OFFLINE RESPONSE COMPARISON\nMetadata changes:\n"
+            "  duration_ms: 180 to 150\n  decoded_bytes: 118 to 129\n"
+            'Response changes:\nChanged "/items/0/name" (string)\n'
+            'Changed "/items/1/id" (number)\nChanged "/items/1/name" (string)\n'
+            'Added "/next" (string)\nChanged "/page" (number)\nRemoved "/total" (number)\n',
+        )
+
+    def test_snapshot_navigation_errors_precede_loading(self):
+        base = ("--read-response", str(self.path))
+        with patch("apiweave.load_snapshot") as load:
+            for extra in (
+                ("--json-path", "/~2"),
+                ("--json-path", "", "--json-path", ""),
+                ("--depth", "0", "--depth", "1"),
+                ("--depth", "-1"),
+                ("--depth", "11"),
+                ("--json", "{}"),
+                ("--limit", "1"),
+            ):
+                status, stdout, _ = run_cli(*(base + extra))
+                self.assertEqual((status, stdout), (2, ""))
+            load.assert_not_called()
+
+    def test_all_six_compatibility_aliases(self):
+        source = str(self.examples / "response-before.json")
+        expected = run_cli("--read-response", source)
+        for flag in ("--rea", "--read", "--read-"):
+            self.assertEqual(run_cli(flag, source), expected)
+        for flag in ("--j", "--js", "--jso", "--json"):
+            with patch("apiweave.run_request", return_value=0) as run:
+                status, _, _ = run_cli("--request", "postman-echo-post", flag, "{}")
+                self.assertEqual(status, 0)
+                self.assertEqual(run.call_args.kwargs["request_body"], b"{}")
+        for args in (
+            ("--request", "postman-echo-post", "--j", "{}", "--json", "{}"),
+            ("--rea", source, "--read-response", source),
+            ("--read", source, "--read", source),
+            ("--rea", source, "--read-json", str(self.path)),
+        ):
+            status, stdout, _ = run_cli(*args)
+            self.assertEqual((status, stdout), (2, ""))
+
+    def test_help_shows_contract_and_hides_compatibility_aliases(self):
+        status, stdout, stderr = run_cli("--help")
+        self.assertEqual((status, stderr), (0, ""))
+        for text in (
+            "--read-json FILE",
+            "--json-path POINTER",
+            "--depth N",
+            "default: 2",
+        ):
+            self.assertIn(text, stdout)
+        for text in ("--rea ", "--read ", "--read- ", "--j ", "--js ", "--jso "):
+            self.assertNotIn(text, stdout)
+
+    def test_direct_script_from_another_directory(self):
+        """Run the real script with small inputs, a deadline and no cache writes."""
+        script = self.examples.parent / "apiweave.py"
+        self.path = self.directory / "-fictional café.json"
+        self.path.write_text('{"data":[{"name":"fixture-secret"}]}', encoding="utf-8")
+        original = self.path.read_bytes()
+        environment = dict(
+            os.environ,
+            NO_COLOR="1",
+            PYTHONIOENCODING="utf-8",
+            XDG_CACHE_HOME=str(self.directory / "cache"),
+        )
+        for args, expected, message in (
+            (("--version",), 0, "APIWeave 1.7.0"),
+            (("--help",), 0, "--read-json FILE"),
+            (
+                ("--read-json=./" + self.path.name, "--json-path", "/data/0"),
+                0,
+                "Root: object",
+            ),
+            (("--read-json", "missing.json"), 1, "Could not read the JSON file."),
+            (("--read-json", str(self.path), "--depth", "11"), 2, "between 0 and 10"),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, str(script), *args],
+                    cwd=self.directory,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, expected)
+                self.assertIn(
+                    message, result.stdout if expected == 0 else result.stderr
+                )
+                self.assertNotIn("fixture-secret", result.stdout + result.stderr)
+                if expected:
+                    self.assertEqual(result.stdout, "")
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.directory.iterdir()), [self.path])
+
+
 class SnapshotAnalysisTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -1013,6 +1513,28 @@ class SnapshotAnalysisTests(unittest.TestCase):
         status, stdout, stderr = run_cli("--read-response", str(self.before))
         self.assertEqual((status, stdout), (1, ""))
         self.assertIn("regular local file", stderr)
+
+    def test_pointer_resolution_precedes_snapshot_report_truncation(self):
+        self.write(self.before, self.snapshot({}, operation="a" * 270_000))
+        args = ("--read-response", str(self.before), "--json-path")
+
+        with self.subTest(pointer="/missing"):
+            status, stdout, stderr = run_cli(*args, "/missing")
+            self.assertEqual(status, 1)
+            self.assertEqual(stdout, "")
+            self.assertIn("JSON Pointer does not resolve in this document.", stderr)
+
+        with self.subTest(pointer=""):
+            status, stdout, stderr = run_cli(*args, "")
+            self.assertEqual(status, 0)
+            self.assertNotIn("[ERROR]", stderr)
+            self.assertTrue(stdout.startswith("OFFLINE RESPONSE SNAPSHOT\n"))
+            self.assertTrue(
+                stdout.endswith(
+                    "Report truncated at 256 KiB; results are incomplete.\n"
+                )
+            )
+            self.assertLessEqual(len(stdout.encode("utf-8")), 256 * 1024)
 
     def test_large_comparison_marks_incomplete_output(self):
         self.write(self.before, self.snapshot({}))

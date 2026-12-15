@@ -1,11 +1,11 @@
-"""Read and compare local APIWeave response snapshots."""
+"""Inspect local JSON structures and read or compare response snapshots."""
 
 import json
 import math
-import os
-import stat
+import re
+from itertools import chain
 
-from openapi_reader import MAX_REPORT_BYTES, bounded_join
+from openapi_reader import MAX_REPORT_BYTES, bounded_join, read_local_bytes
 
 SNAPSHOT_SCHEMA = "apiweave-response-v1"
 MAX_SNAPSHOT_BYTES = 512 * 1024
@@ -32,7 +32,7 @@ JSON_TYPES = {
 
 
 class SnapshotError(ValueError):
-    """A snapshot could not be read or validated."""
+    """Local JSON could not be read, validated or navigated."""
 
 
 def unique_object(pairs):
@@ -55,15 +55,16 @@ def finite_float(text):
     return value
 
 
-def check_depth(value, depth=0):
+def check_depth(value, depth=0, *, subject="Snapshot response"):
+    """Validate all nesting, independently of the displayed structural depth."""
     if depth > MAX_RESPONSE_DEPTH:
-        raise SnapshotError("Snapshot response is nested too deeply.")
+        raise SnapshotError(f"{subject} is nested too deeply.")
     if isinstance(value, dict):
         for item in value.values():
-            check_depth(item, depth + 1)
+            check_depth(item, depth + 1, subject=subject)
     elif isinstance(value, list):
         for item in value:
-            check_depth(item, depth + 1)
+            check_depth(item, depth + 1, subject=subject)
 
 
 def validate_metadata(metadata):
@@ -92,29 +93,50 @@ def validate_metadata(metadata):
         raise SnapshotError("Invalid HTTP response metadata.")
 
 
+def decode_json(data):
+    """Decode strict UTF-8 JSON without imposing snapshot envelope rules."""
+    return json.loads(
+        data.decode("utf-8"),
+        object_pairs_hook=unique_object,
+        parse_constant=reject_nonfinite,
+        parse_float=finite_float,
+    )
+
+
+def load_json(path):
+    """Read and validate a complete local JSON value within snapshot limits."""
+    try:
+        data = read_local_bytes(path, MAX_SNAPSHOT_BYTES, SnapshotError)
+    except SnapshotError:
+        raise
+    except (OSError, ValueError):
+        raise SnapshotError("Could not read the JSON file.") from None
+    if len(data) > MAX_SNAPSHOT_BYTES:
+        raise SnapshotError("JSON document exceeds the 512 KiB size limit.")
+    try:
+        value = decode_json(data)
+        check_depth(value, subject="JSON document")
+    except SnapshotError:
+        raise
+    except RecursionError:
+        raise SnapshotError("JSON document is nested too deeply.") from None
+    except ValueError:
+        raise SnapshotError("Document must contain valid UTF-8 JSON.") from None
+    return value
+
+
 def load_snapshot(path):
+    """Retain the original snapshot validation order, limits and diagnostics."""
     try:
         # Open without blocking so special files can be rejected before reading.
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise SnapshotError("Expected a regular local file.")
-            with os.fdopen(descriptor, "rb", closefd=False) as file:
-                data = file.read(MAX_SNAPSHOT_BYTES + 1)
-        finally:
-            os.close(descriptor)
+        data = read_local_bytes(path, MAX_SNAPSHOT_BYTES, SnapshotError)
     except OSError:
         raise SnapshotError("Could not read the snapshot file.") from None
     if len(data) > MAX_SNAPSHOT_BYTES:
         raise SnapshotError("Snapshot exceeds the 512 KiB size limit.")
 
     try:
-        snapshot = json.loads(
-            data.decode("utf-8"),
-            object_pairs_hook=unique_object,
-            parse_constant=reject_nonfinite,
-            parse_float=finite_float,
-        )
+        snapshot = decode_json(data)
     except SnapshotError:
         raise
     except RecursionError:
@@ -137,6 +159,74 @@ def load_snapshot(path):
 def pointer(path):
     parts = (str(part).replace("~", "~0").replace("/", "~1") for part in path)
     return json.dumps("".join(f"/{part}" for part in parts), ensure_ascii=True)
+
+
+def parse_pointer(text):
+    """Parse RFC 6901 string notation; an explicit empty string selects root."""
+    if text == "":
+        return ()
+    if not text.startswith("/"):
+        raise SnapshotError("JSON Pointer must be empty or start with '/'.")
+    if re.search(r"~(?:[^01]|$)", text):
+        raise SnapshotError("JSON Pointer contains an invalid '~' escape.")
+    # Decode slash first: ~01 denotes the literal key ~1, not a slash.
+    return tuple(
+        part.replace("~1", "/").replace("~0", "~") for part in text[1:].split("/")
+    )
+
+
+def resolve_pointer(value, path):
+    """Resolve literal object keys or canonical array indices without queries."""
+    for part in path:
+        if isinstance(value, dict) and part in value:
+            value = value[part]
+        elif (
+            isinstance(value, list)
+            and re.fullmatch(r"0|[1-9][0-9]*", part)
+            # Bound conversion even for thousands of index digits.
+            and len(part) <= len(str(len(value)))
+            and int(part) < len(value)
+        ):
+            value = value[int(part)]
+        else:
+            raise SnapshotError("JSON Pointer does not resolve in this document.")
+    return value
+
+
+def describe_structure(value, path=(), depth=2, level=0):
+    """Yield types and sizes only, with depth measured from the selected root."""
+    if level == 0:
+        yield f"Selected path: {pointer(path)}"
+    kind = JSON_TYPES[type(value)]
+    size = ""
+    if kind in ("object", "array"):
+        unit = "fields" if kind == "object" else "items"
+        size = f" ({len(value)} {unit})"
+    label = "Root" if level == 0 else pointer(path)
+    yield f"{'  ' * level}{label}: {kind}{size}"
+    if kind not in ("object", "array") or not value:
+        return
+    if level == depth:
+        yield f"{'  ' * (level + 1)}... (depth limit; {len(value)} children not shown)"
+        return
+    children = (
+        ((key, value[key]) for key in sorted(value))
+        if kind == "object"
+        else enumerate(value)
+    )
+    for key, child in children:
+        yield from describe_structure(child, (*path, key), depth, level + 1)
+
+
+def json_report(value, path=(), depth=2):
+    """Build a bounded structural report without exposing scalar contents."""
+    selected = resolve_pointer(value, path)
+    return bounded_join(
+        chain(("OFFLINE JSON INSPECTION",), describe_structure(selected, path, depth)),
+        "\n",
+        limit=MAX_REPORT_BYTES - 1,
+        notice=TRUNCATION_NOTICE,
+    )
 
 
 def describe_response(value):
@@ -184,14 +274,17 @@ def snapshot_metadata(snapshot):
     }
 
 
-def report_lines(before, after):
+def report_lines(before, after, *, structure=None):
     old_metadata = snapshot_metadata(before)
     if after is None:
         yield "OFFLINE RESPONSE SNAPSHOT"
         for field, value in old_metadata.items():
             yield f"{field}: {json.dumps(value, ensure_ascii=True)}"
         yield "Response structure:"
-        yield from describe_response(before["response"])
+        if structure is None:
+            yield from describe_response(before["response"])
+        else:
+            yield from structure
         return
 
     yield "OFFLINE RESPONSE COMPARISON"
@@ -217,9 +310,18 @@ def report_lines(before, after):
         yield from differences
 
 
-def snapshot_report(before, after=None):
+def snapshot_report(before, after=None, *, path=None, depth=None):
+    """Resolve the selection before rendering a byte-limited snapshot report."""
+    structure = None
+    if after is None and (path is not None or depth is not None):
+        selected_path = () if path is None else path
+        # Metadata can exhaust the report budget before any structure is shown.
+        selected = resolve_pointer(before["response"], selected_path)
+        structure = describe_structure(
+            selected, selected_path, 2 if depth is None else depth
+        )
     return bounded_join(
-        report_lines(before, after),
+        report_lines(before, after, structure=structure),
         "\n",
         limit=MAX_REPORT_BYTES - 1,
         notice=TRUNCATION_NOTICE,

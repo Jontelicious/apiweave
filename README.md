@@ -1,4 +1,4 @@
-# APIWeave v1.6.1
+# APIWeave v1.7.0
 
 **API & Web Data Inspection Toolkit**
 
@@ -17,6 +17,8 @@ evolution family.
   filtering.
 - Offline inspection and comparison of `apiweave-response-v1` response
   snapshots, including snapshots from earlier APIWeave versions.
+- Offline JSON structure inspection with JSON Pointer navigation and bounded
+  display depth, also available for saved responses.
 - Offline HTML inspection and structured extraction with JSON and CSV export.
 - Offline website metadata inspection for `robots.txt`, `security.txt`,
   `llms.txt`, XML sitemaps and sitemap indexes, and HTTP response header captures.
@@ -71,12 +73,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.6.1-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.7.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.6.1-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.7.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -117,6 +119,7 @@ python apiweave.py --inspect
 python apiweave.py --export-json result.json
 python apiweave.py --request jsonplaceholder-post
 python apiweave.py --request postman-echo
+python apiweave.py --read-json examples/document.json --json-path /data/0
 python apiweave.py --openapi examples/openapi.json
 python apiweave.py --openapi examples/openapi.json --openapi-method GET
 python apiweave.py --openapi examples/openapi.json --openapi-path /species
@@ -146,6 +149,11 @@ python apiweave.py --help
   `--request` only.
 - `--read-response FILE`: inspect a saved response snapshot offline.
 - `--compare-responses BEFORE AFTER`: compare two saved response snapshots offline.
+- `--read-json FILE`: inspect one local JSON object, array or scalar offline.
+- `--json-path POINTER`: select a value with `--read-json` or `--read-response`.
+  An explicitly supplied empty pointer (`--json-path ''`) selects the root.
+- `--depth N`: limit structural display nesting to `0–10`, default `2`.
+  Requires `--read-json` or `--read-response`. The selected root is depth `0`.
 - `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network
   access. May be specified only once per invocation.
 - `--openapi-method METHOD`: with `--openapi`, show only operations with this
@@ -164,13 +172,13 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.6.1` and exit `0` without network access,
+- `--version`: print `APIWeave 1.7.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
 The no-argument PokéAPI workflow can send network requests. Explicit modes
 (`--request`, `--openapi`, `--html`,
-`--metadata`, `--read-response`, and `--compare-responses`) are mutually
+`--metadata`, `--read-json`, `--read-response`, and `--compare-responses`) are mutually
 exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
 
 `--openapi-method` and `--openapi-path` require `--openapi` and are rejected in
@@ -203,6 +211,23 @@ are never overwritten. If temporary file cleanup fails after the report is
 saved, APIWeave prints a warning and exits successfully. Without
 `--export-json`, APIWeave saves no report.
 
+### Everyday command reference
+
+Use `apiweave` instead of `python apiweave.py` after installation.
+
+| Task | Command | Network |
+| --- | --- | --- |
+| JSON structure | `python apiweave.py --read-json examples/document.json` | None |
+| Navigate JSON | `python apiweave.py --read-json examples/document.json --json-path /data/0 --depth 1` | None |
+| Saved response | `python apiweave.py --read-response examples/response-before.json` | None |
+| Compare responses | `python apiweave.py --compare-responses examples/response-before.json examples/response-after.json` | None |
+| API documentation | `python apiweave.py --openapi examples/openapi.json` | None |
+| HTML tables | `python apiweave.py --html examples/page.html --tables` | None |
+| Website metadata | `python apiweave.py --metadata robots examples/robots.txt` | None |
+| Help or version | `python apiweave.py --help` / `python apiweave.py --version` | None |
+| Fixed demo GET | `python apiweave.py --request jsonplaceholder-post` | Active |
+| PokéAPI chain | `python apiweave.py --limit 1` | Active, unless cached |
+
 ## Offline examples
 
 The `examples/` directory contains small synthetic files so every offline mode
@@ -210,6 +235,8 @@ can be tried without downloading a document or capturing a snapshot. Run the
 commands from the repository root:
 
 ```bash
+python apiweave.py --read-json examples/document.json
+python apiweave.py --read-json examples/document.json --json-path /data/0 --depth 1
 python apiweave.py --openapi examples/openapi.json
 python apiweave.py --openapi examples/openapi.json --openapi-method GET
 python apiweave.py --openapi examples/openapi.json --openapi-path /species
@@ -230,13 +257,16 @@ is a fictional library page with a GET search form, POST login form, and catalog
 table. All example data is fictional; the files contain no credentials, private
 service information, or captured personal data.
 
+`examples/document.json` is a fictional library catalogue with nested records,
+arrays, scalar types, empty containers and keys that demonstrate pointer escaping.
+
 ### PokéAPI example output
 
 Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.6.1                                    | o
+  o | APIWeave v1.7.0                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
@@ -440,6 +470,104 @@ escape untrusted text and explicitly mark incomplete output when the 256 KiB
 report limit is reached. A completed command exits `0`, even when differences
 exist or the report is truncated. Input errors exit `1`; invalid option
 combinations exit `2`.
+
+`--read-response` retains that summary when neither `--json-path` nor `--depth`
+is supplied. Either option requests the structural tree described below,
+while keeping the snapshot metadata. Pointers start at the stored `response`,
+not the snapshot envelope:
+
+```bash
+python apiweave.py --read-response examples/response-before.json --json-path /items/0
+python apiweave.py --read-response examples/response-before.json --json-path '' --depth 0
+```
+
+Comparison behavior is unchanged; comparison does not accept navigation or depth.
+
+## Offline JSON inspection and navigation
+
+```bash
+python apiweave.py --read-json examples/document.json
+python apiweave.py --read-json examples/document.json --json-path /data
+python apiweave.py --read-json examples/document.json --json-path /data/0 --depth 1
+python apiweave.py --read-json examples/document.json --json-path '' --depth 0
+python apiweave.py --read-json examples/document.json --json-path /meta/source~1name
+```
+
+Any JSON root type is supported. Reports show the selected path, types and
+container sizes, not scalar contents. Object keys are sorted; array entries
+keep their index order. Paths remain relative to the original document root
+(or stored response), even when display depth starts at a selected subtree.
+For `/data/0 --depth 1`, the example report is:
+
+```text
+OFFLINE JSON INSPECTION
+Selected path: "/data/0"
+Root: object (5 fields)
+  "/data/0/available": boolean
+  "/data/0/details": object (3 fields)
+    ... (depth limit; 3 children not shown)
+  "/data/0/id": number
+  "/data/0/tags": array (2 items)
+    ... (depth limit; 2 children not shown)
+  "/data/0/title": string
+```
+
+### JSON Pointer rules
+
+`--json-path` uses RFC 6901 string notation, not JSONPath:
+
+- `''` selects the root. `/` selects an object key whose name is empty.
+- `/data/0` selects index `0` of the `data` array.
+- `~1` represents `/` in a key; `~0` represents `~`. For example,
+  `/meta/source~1name` and `/meta/edition~0code`.
+- Object keys remain literal: `/meta/0` selects key `"0"`, not an array index.
+  Keys such as `"01"` are also valid object keys.
+- Array indices use ASCII decimal digits without leading zeros, except `0`.
+  Negative indices, `+0`, `01`, empty indices and `-` cannot select array entries.
+- Invalid escapes are rejected. `~01` decodes once to the literal key `~1`.
+- URI fragments (`#/data`), percent-decoding, wildcards, regular expressions,
+  automatic discovery and executable queries are not supported.
+
+Quote pointers containing shell-special characters. Pointers and filenames can
+also use `--json-path=VALUE` and `--read-json=FILE` when needed.
+
+### Depth, limits and safety
+
+Display depth defaults to `2`, with a maximum of `10`; `0` shows only the
+selected root type and size. Nonempty containers at the boundary explicitly
+state how many immediate children are not shown. Empty containers need no marker.
+This is independent of validation: the entire input must pass strict JSON
+validation and the **512-level nesting limit**, even for a shallow display or
+a selected subtree.
+
+Inputs must be regular local **UTF-8** files no larger than **512 KiB**.
+Duplicate object keys, non-finite numbers (including overflowing floats),
+malformed JSON and excessive nesting are rejected. UTF-8 BOMs and UTF-16/32
+input are not accepted. Filenames do not need a `.json` extension.
+Standard Python floating-point parsing still applies; this is not a
+precision-sensitive numeric inspection tool.
+
+Reports are limited to **256 KiB**, including the final newline and the
+explicit incomplete-report notice. Depth omission and byte-limit truncation
+have different markers. No input is changed; no cache, export or network
+request is made. These bounds are not comprehensive CPU or memory guarantees.
+
+Each option may appear once. `--json-path` and `--depth` require `--read-json`
+or `--read-response`; other modes and request, PokéAPI or export options cannot
+be combined with them. Invalid combinations, malformed pointer syntax and
+invalid depth exit `2` before input is read. Invalid documents or unresolved
+pointers exit `1` without partial stdout. Successful inspections, including
+depth-limited or byte-truncated reports, exit `0`.
+
+The POST option `--json` is unchanged. Its existing `--j`, `--js` and `--jso`
+abbreviations remain POST options. Existing `--rea`, `--read` and `--read-`
+abbreviations still mean `--read-response`, not `--read-json`.
+
+Scalar response contents are not deliberately rendered. **Field names,
+displayed pointers and snapshot metadata can still contain sensitive data.**
+Pointer arguments can also appear in shell history and process listings.
+Terminal escaping prevents control-character injection, not disclosure.
+Use fictional or suitably sanitized inputs when sharing reports.
 
 ## Offline OpenAPI inspection
 
@@ -767,8 +895,8 @@ APIWeave is a single-command terminal application with five flat modules.
   fixed demo requests, snapshot export, and terminal rendering.
 - `openapi_reader.py` — offline OpenAPI 3.x reader with bounded parsing,
   filtering, and terminal-safe report rendering.
-- `response_snapshot.py` — snapshot validation, structural reading, and
-  comparison.
+- `response_snapshot.py` — strict local JSON and snapshot validation, JSON
+  Pointer navigation, bounded structural reading, and response comparison.
 - `html_reader.py` — offline HTML inspection, extraction, and bounded reports.
 - `metadata_reader.py` — offline website metadata readers and bounded reports.
 
@@ -806,6 +934,11 @@ at runtime. Use an isolated environment for installation.
 
 ## Python compatibility
 
+- AgentVM: v1.7.0 source verified on Fedora 44 with CPython 3.14.10 and
+  Expat 2.9.0: 127 passing regression tests, no skips; Ruff lint and format
+  checks passed. Direct-script offline inspection was verified. Installed-command
+  and Linux Mint v1.7.0 verification are deferred; earlier Mint evidence and
+  AW140-L01 below remain applicable.
 - AgentVM: v1.4.0 baseline verified on CPython 3.14.10 with Expat 2.9.0
   and 99 passing tests.
 - Linux Mint: v1.2.0 and v1.3.0 verified on CPython 3.12.3. v1.3.0 had 81 passing tests

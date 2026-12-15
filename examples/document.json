@@ -1,0 +1,29 @@
+{
+  "data": [
+    {
+      "id": 101,
+      "title": "The Paper Observatory",
+      "available": true,
+      "tags": ["fiction", "astronomy"],
+      "details": {
+        "pages": 240,
+        "rating": 4.5,
+        "next_edition": null
+      }
+    },
+    {
+      "id": 102,
+      "title": "A Map of Quiet Rivers",
+      "available": false,
+      "tags": [],
+      "details": {}
+    }
+  ],
+  "meta": {
+    "total": 2,
+    "": "fictional catalogue",
+    "source/name": "Example Library",
+    "edition~code": "demo",
+    "0": "numeric object key"
+  }
+}

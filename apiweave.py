@@ -37,7 +37,10 @@ from response_snapshot import (
     MAX_SNAPSHOT_BYTES,
     SNAPSHOT_SCHEMA,
     SnapshotError,
+    json_report,
+    load_json,
     load_snapshot,
+    parse_pointer,
     snapshot_report,
 )
 
@@ -82,7 +85,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION:<40} | o
@@ -593,7 +596,19 @@ def run_html(
     return 0
 
 
-def run_snapshot_analysis(paths):
+def run_json(path, json_path, depth):
+    """Inspect one local JSON document without entering a network workflow."""
+    try:
+        overview = json_report(load_json(path), json_path, depth)
+    except SnapshotError as error:
+        report("[ERROR]", f"FILE: {error}", RED)
+        return 1
+    print(overview)
+    return 0
+
+
+def run_snapshot_analysis(paths, *, json_path=None, depth=None):
+    """Keep legacy reports unless navigation or display depth was requested."""
     snapshots = []
     labels = ("BEFORE", "AFTER") if len(paths) == 2 else ("FILE",)
     for label, path in zip(labels, paths):
@@ -602,7 +617,12 @@ def run_snapshot_analysis(paths):
         except SnapshotError as error:
             report("[ERROR]", f"{label}: {error}", RED)
             return 1
-    print(snapshot_report(*snapshots))
+    try:
+        overview = snapshot_report(*snapshots, path=json_path, depth=depth)
+    except SnapshotError as error:
+        report("[ERROR]", f"FILE: {error}", RED)
+        return 1
+    print(overview)
     return 0
 
 
@@ -897,10 +917,11 @@ def run_request(
 def main(argv=None):
     metadata_types = ", ".join(METADATA_PARSERS)
     parser = BannerParser(
-        description="Inspect local HTML, website metadata, OpenAPI, or response "
+        description="Inspect local JSON, HTML, website metadata, OpenAPI, or response "
         "snapshots, send a demo request, or follow the PokéAPI chain.",
         epilog=(
             "Examples:\n"
+            "  apiweave --read-json examples/document.json --json-path /data/0\n"
             "  apiweave --metadata headers examples/headers.txt\n"
             "  apiweave --html examples/page.html --tables\n"
             "  apiweave --openapi examples/openapi.json --openapi-method GET\n"
@@ -956,12 +977,31 @@ def main(argv=None):
         help="Send one fixed public demo GET or POST and show response metadata",
     )
     modes.add_argument(
+        "--read-json",
+        action="append",
+        type=file_path,
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Inspect a local JSON value without network access",
+    )
+    modes.add_argument(
         "--read-response",
         action="append",
         type=file_path,
         metavar="FILE",
         default=argparse.SUPPRESS,
         help="Inspect a saved response snapshot without network access",
+    )
+    # --read-json must not steal previously unique --read-response prefixes.
+    modes.add_argument(
+        "--rea",
+        "--read",
+        "--read-",
+        dest="read_response",
+        action="append",
+        type=file_path,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     modes.add_argument(
         "--compare-responses",
@@ -971,6 +1011,22 @@ def main(argv=None):
         metavar=("BEFORE", "AFTER"),
         default=argparse.SUPPRESS,
         help="Compare two saved response snapshots without network access",
+    )
+    json_group = parser.add_argument_group("Offline JSON navigation")
+    json_group.add_argument(
+        "--json-path",
+        action="append",
+        metavar="POINTER",
+        default=argparse.SUPPRESS,
+        help="Select a JSON Pointer, including '' for root (requires --read-json or --read-response)",
+    )
+    json_group.add_argument(
+        "--depth",
+        type=int,
+        action="append",
+        metavar="N",
+        default=argparse.SUPPRESS,
+        help="Structural display depth, 0-10; selected root is 0 (default: 2; requires --read-json or --read-response)",
     )
     html_group = parser.add_argument_group("HTML extraction and export")
     html_group.add_argument(
@@ -1037,6 +1093,16 @@ def main(argv=None):
         metavar="OBJECT",
         default=argparse.SUPPRESS,
         help="Send one JSON object with --request postman-echo-post (required for POST)",
+    )
+    # --json-path must not steal the existing POST --json abbreviations.
+    request_group.add_argument(
+        "--j",
+        "--js",
+        "--jso",
+        dest="json",
+        action="append",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     request_group.add_argument(
         "--save-response",
@@ -1174,8 +1240,33 @@ def main(argv=None):
     if request is not None and len(request) != 1:
         parser.usage_error("--request may be specified only once")
     operation = request[0] if request is not None else None
+    read_json = args.get("read_json", ())
     read_response = args.get("read_response", ())
     compare_responses = args.get("compare_responses", ())
+    if read_json:
+        if len(read_json) != 1:
+            parser.usage_error("--read-json may be specified only once")
+        if args.keys() - {"read_json", "json_path", "depth"}:
+            parser.usage_error("--read-json accepts only --json-path and --depth")
+        if "\0" in str(read_json[0]):
+            parser.usage_error("expected a file path without NUL")
+    json_paths, depths = args.get("json_path", ()), args.get("depth", ())
+    if (json_paths or depths) and not (read_json or read_response):
+        parser.usage_error(
+            "--json-path and --depth require --read-json or --read-response"
+        )
+    if len(json_paths) > 1 or len(depths) > 1:
+        parser.usage_error("Specify each JSON navigation option only once")
+    json_path, depth = None, None
+    if json_paths:
+        try:
+            json_path = parse_pointer(json_paths[0])
+        except SnapshotError as error:
+            parser.usage_error(str(error))
+    if depths:
+        depth = depths[0]
+        if not 0 <= depth <= 10:
+            parser.usage_error("--depth must be between 0 and 10")
     if len(read_response) > 1 or len(compare_responses) > 1:
         parser.usage_error("Specify the snapshot analysis option only once")
     if (read_response or compare_responses) and {
@@ -1245,9 +1336,15 @@ def main(argv=None):
         )
     if openapi is not None:
         return run_openapi(openapi, openapi_method, openapi_path)
+    if read_json:
+        return run_json(
+            read_json[0],
+            () if json_path is None else json_path,
+            2 if depth is None else depth,
+        )
     if read_response or compare_responses:
         paths = read_response or compare_responses[0]
-        return run_snapshot_analysis(paths)
+        return run_snapshot_analysis(paths, json_path=json_path, depth=depth)
     if operation is not None:
         return run_request(
             operation,
