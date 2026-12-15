@@ -1,7 +1,9 @@
 import json
 import os
 import ssl
+import sys
 import unittest
+from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
 from contextlib import redirect_stderr, redirect_stdout
 from http.client import HTTPSConnection
 from io import BytesIO, StringIO
@@ -11,6 +13,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 import requests
+from bs4 import ParserRejectedMarkup
 
 import apiweave
 
@@ -128,13 +131,16 @@ class RequestModeTests(unittest.TestCase):
     def test_help_and_incompatible_arguments_are_offline(self):
         status, stdout, stderr = run_cli("--help")
         self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(run_cli("--h"), (status, stdout, stderr))
         for text in (
-            "v1.0.0",
+            f"v{apiweave.VERSION}",
+            "API & Web Data Inspection Toolkit",
             "--version",
             "jsonplaceholder-post",
             "postman-echo",
             "postman-echo-post",
             "--openapi",
+            "--html FILE",
             "--param KEY=VALUE",
             "--json OBJECT",
             "--save-response FILE",
@@ -169,6 +175,7 @@ class RequestModeTests(unittest.TestCase):
         self.https.assert_not_called()
         for args in (
             ("--version", "--openapi", "spec.json"),
+            ("--version", "--html", "page.html"),
             ("--version", "--request", "postman-echo"),
             ("--version", "--read-response", "snapshot.json"),
             ("--version", "--compare-responses", "a.json", "b.json"),
@@ -479,7 +486,7 @@ class RequestModeTests(unittest.TestCase):
                     json.loads(snapshot),
                     {
                         "schema": "apiweave-response-v1",
-                        "apiweave_version": "1.0.0",
+                        "apiweave_version": apiweave.VERSION,
                         "operation": operation,
                         "metadata": {
                             "source": "HTTP",
@@ -1057,7 +1064,7 @@ class OpenApiFilterTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("--openapi-method METHOD", stdout)
         self.assertIn("--openapi-path PATH", stdout)
-        self.assertIn("v1.0.0", stdout)
+        self.assertIn(f"v{apiweave.VERSION}", stdout)
 
     def test_unfiltered_report_is_unchanged(self):
         self.write(self.fixture())
@@ -1357,6 +1364,332 @@ class OpenApiFilterTests(unittest.TestCase):
             stdout.endswith("Documented behavior only. No requests sent.\n")
         )
         self.assertLessEqual(len(stdout.encode("utf-8")), 400)
+
+
+class HtmlInspectionTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "page.html"
+
+    def inspect(self, data):
+        self.path.write_bytes(data)
+        return run_cli("--html", str(self.path))
+
+    def test_example_reports_structure_without_network_or_writes(self):
+        example = Path(__file__).resolve().parents[1] / "examples" / "page.html"
+        self.path.write_bytes(example.read_bytes())
+        before = self.path.read_bytes(), self.path.stat().st_mtime_ns
+        cache = self.path.parent / "cache"
+        with (
+            patch.dict(os.environ, XDG_CACHE_HOME=str(cache)),
+            patch("socket.socket") as socket,
+            patch("socket.getaddrinfo") as resolve,
+        ):
+            status, stdout, stderr = run_cli("--html", str(self.path))
+        socket.assert_not_called()
+        resolve.assert_not_called()
+        self.assertFalse(cache.exists())
+        self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
+        self.assertEqual(status, 0)
+        self.assertEqual(stderr, apiweave.BANNER + "\n\n")
+        for line in (
+            "OFFLINE HTML INSPECTION",
+            "Title: Moonbeam Library",
+            "Language: en",
+            "Declared encoding: utf-8",
+            "Detected encoding: utf-8",
+            "Counts: meta: 3 | headings: 4 | links: 4 | forms: 2 | tables: 1",
+            "Semantic structure: header: 1 | nav: 1 | main: 1 | section: 2",
+            "property: og:title | content: Moonbeam Library",
+            "Opening hours | href: hours.html",
+            "Form 1 (2 fields): action: /search | method: get",
+            "Form 2 (3 fields): action: /login | method: post",
+            "password (input, type: password)",
+            "Table 1: 3 rows | max 2 cells per row | caption: Featured books",
+            "Headers: Title | Shelf",
+            "Documented structure only. No requests sent.",
+        ):
+            self.assertIn(line, stdout)
+        self.assertIn(
+            "  H1: Moonbeam Library\n  H2: Catalogue\n"
+            "  H2: Library accounts\n  H3: Member sign-in\n",
+            stdout,
+        )
+        self.assertNotIn("Sample query", stdout + stderr)
+
+    def test_preserves_declared_attributes_and_omits_control_values(self):
+        status, stdout, stderr = self.inspect(
+            b'<base href="https://example.invalid/">'
+            b'<meta name="description" content="meta\x1b[31m">'
+            b'<a href="../page?q=1&amp;b=2&#10;end">Link\x1b'
+            b"<textarea>TEXTAREA-VALUE</textarea></a>"
+            b'<form id="example" action="../form" method="PoSt" enctype="text/plain">'
+            b'<input name="token" type="hidden" value="INPUT-VALUE">'
+            b'<textarea name="note">NOTE-VALUE</textarea>'
+            b'<select name="item" multiple><option value="OPTION-VALUE">'
+            b"OPTION-TEXT</option></select></form>"
+            b"<h6>Recovered"
+            b'<button name="other" form="example" value="BUTTON-VALUE">'
+            b'<img src="local.png" alt="">BUTTON-TEXT</button>'
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(r"content: meta\x1b[31m", stdout)
+        self.assertIn(r"Link\x1b | href: ../page?q=1&b=2\nend", stdout)
+        self.assertIn(
+            "Form 1 (4 fields): action: ../form | method: PoSt | enctype: text/plain",
+            stdout,
+        )
+        self.assertIn("note (textarea)", stdout)
+        self.assertIn("item (select, multiple)", stdout)
+        self.assertIn("other (button, type: (not declared))", stdout)
+        self.assertIn("  H6: Recovered", stdout.splitlines())
+        self.assertIn("Other elements: paragraphs: 0 | images: 1 | scripts: 0", stdout)
+        for hidden in (
+            "\x1b",
+            "TEXTAREA-VALUE",
+            "NOTE-VALUE",
+            "INPUT-VALUE",
+            "OPTION-VALUE",
+            "OPTION-TEXT",
+            "BUTTON-VALUE",
+            "BUTTON-TEXT",
+            "https://example.invalid/",
+        ):
+            self.assertNotIn(hidden, stdout + stderr)
+
+    def test_control_descendants_count_without_detail_records(self):
+        status, stdout, stderr = self.inspect(
+            b"<output>"
+            b"<title>CONTROL-TITLE</title>"
+            b'<meta charset="CONTROL-CHARSET" content="CONTROL-META">'
+            b"<h2>CONTROL-HEADING</h2>"
+            b'<a href="/CONTROL-HREF">CONTROL-LINK</a>'
+            b'<form action="/CONTROL-ACTION"><input name="CONTROL-FIELD"></form>'
+            b"<table><tr><th>CONTROL-HEADER</th></tr></table>"
+            b'<img src="CONTROL-IMAGE">'
+            b"</output>"
+            b'<title>Visible title</title><meta charset="utf-8">'
+            b'<h2>Visible heading</h2><a href="/visible">Visible link</a>'
+            b'<form action="/visible"><input name="query" type="search" value="CONTROL-VALUE">'
+            b'<textarea name="note">CONTROL-TEXTAREA</textarea></form>'
+            b"<table><tr><th>Visible header</th></tr></table>"
+        )
+
+        self.assertEqual(status, 0)
+        for line in (
+            "Title: Visible title",
+            "Declared encoding: utf-8",
+            "Counts: meta: 2 | headings: 2 | links: 2 | forms: 2 | tables: 2",
+            "Counts include elements inside form controls; detail sections omit them.",
+            "Other elements: paragraphs: 0 | images: 1 | scripts: 0",
+            "  charset: utf-8",
+            "  H2: Visible heading",
+            "  Visible link | href: /visible",
+            "  Form 1 (2 fields): action: /visible | method: (not declared) | enctype: (not declared)",
+            "    query (input, type: search)",
+            "    note (textarea)",
+            "    Headers: Visible header",
+        ):
+            self.assertIn(line, stdout.splitlines())
+        self.assertNotIn("CONTROL-", stdout + stderr)
+        self.assertNotIn("Form 2", stdout)
+        self.assertNotIn("Table 2", stdout)
+
+    def test_deep_text_summary_skips_controls_and_preserves_order(self):
+        status, stdout, stderr = self.inspect(
+            b"<h2> Before "
+            + b"<span>" * 2000
+            + b" middle <!-- ignored --><button>CONTROL-TEXT</button> after "
+            + b"<em>word</em>" * 2000
+            + b"</span>" * 2000
+            + b"</h2><h3>Next heading</h3>"
+        )
+
+        self.assertEqual(status, 0)
+        self.assertIn("  H2: Before middle after word word", stdout)
+        self.assertIn("  H3: Next heading", stdout.splitlines())
+        self.assertNotIn("CONTROL-TEXT", stdout + stderr)
+        self.assertNotIn("ignored", stdout)
+
+    def test_nested_tables_count_own_rows_and_cells(self):
+        status, stdout, _ = self.inspect(
+            b"<table><caption>Outer<button>CAPTION-CONTROL</button></caption><thead><tr>"
+            b'<th colspan="3">Outer header<button>HEADER-CONTROL</button>'
+            b"<table><caption>Inner</caption>"
+            b"<tr><th>Inner header</th></tr><tr><td>Inner data</td></tr></table></th>"
+            b"</tr></thead><tbody><tr><td>Outer data</td></tr></tbody></table>"
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "Table 1: 2 rows | max 1 cells per row | caption: Outer\n"
+            "    Headers: Outer header\n",
+            stdout,
+        )
+        self.assertIn(
+            "Table 2: 2 rows | max 1 cells per row | caption: Inner\n"
+            "    Headers: Inner header\n",
+            stdout,
+        )
+        self.assertNotIn("-CONTROL", stdout)
+
+    def test_encoding_declaration_and_decoding_are_distinct(self):
+        for data, declared, detected, title in (
+            (
+                '\ufeff<meta charset="windows-1252"><title>Café</title>'.encode(),
+                "windows-1252",
+                "utf-8",
+                "Café",
+            ),
+            (
+                (
+                    b'<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">'
+                    b"<title>\x80</title>"
+                ),
+                "windows-1252",
+                "windows-1252",
+                "€",
+            ),
+            (
+                '<meta charset="unknown"><title>\ufffd</title>'.encode(),
+                "unknown",
+                "utf-8",
+                "\ufffd",
+            ),
+        ):
+            with self.subTest(declared=declared):
+                with patch("bs4.dammit._chardet_dammit", return_value=None):
+                    status, stdout, _ = self.inspect(data)
+                self.assertEqual(status, 0)
+                self.assertIn(f"Declared encoding: {declared}\n", stdout)
+                self.assertIn(f"Detected encoding: {detected}\n", stdout)
+                self.assertIn(f"Title: {title}\n", stdout)
+                self.assertNotIn("Decoding warning", stdout)
+
+    def test_decoding_replacements_are_reported(self):
+        with (
+            patch("bs4.dammit._chardet_dammit", return_value=None),
+            self.assertLogs("bs4.dammit", "WARNING"),
+        ):
+            status, stdout, _ = self.inspect(b"<meta charset=utf-8><title>\x81</title>")
+        self.assertEqual(status, 0)
+        self.assertIn("Decoding warning: some bytes were replaced with U+FFFD.", stdout)
+        self.assertIn("Title: \ufffd\n", stdout)
+
+    def test_empty_and_sparse_documents_succeed(self):
+        for data in (b"", b"https://example.invalid/"):
+            with self.subTest(data=data):
+                status, stdout, stderr = self.inspect(data)
+                self.assertEqual((status, stderr), (0, apiweave.BANNER + "\n\n"))
+                self.assertIn("Title: (not declared)", stdout)
+                self.assertIn(
+                    "Counts: meta: 0 | headings: 0 | links: 0 | forms: 0", stdout
+                )
+                self.assertNotIn("Decoding warning", stdout)
+                if not data:
+                    self.assertIn("Detected encoding: (unavailable)\n", stdout)
+
+    def test_bom_only_documents_report_encoding(self):
+        for data, encoding in (
+            (BOM_UTF8, "utf-8"),
+            (BOM_UTF16_BE, "utf-16be"),
+            (BOM_UTF16_LE, "utf-16le"),
+            (BOM_UTF32_BE, "utf-32be"),
+            (BOM_UTF32_LE, "utf-32le"),
+        ):
+            with self.subTest(encoding=encoding):
+                status, stdout, stderr = self.inspect(data)
+                self.assertEqual((status, stderr), (0, apiweave.BANNER + "\n\n"))
+                self.assertIn(f"Detected encoding: {encoding}\n", stdout)
+                self.assertIn(
+                    "Counts: meta: 0 | headings: 0 | links: 0 | forms: 0 | tables: 0",
+                    stdout,
+                )
+                self.assertNotIn("Decoding warning", stdout)
+
+    def test_bad_file_inputs_fail_without_partial_output(self):
+        missing = self.path.parent / "missing-\n\x1b.html"
+        fifo = self.path.parent / "fifo"
+        os.mkfifo(fifo)
+        with self.path.open("wb") as file:
+            file.truncate(10 * 1024 * 1024 + 1)
+        for path, error in (
+            (missing, "No such file"),
+            (fifo, "Expected a regular local file"),
+            (self.path.parent, "Expected a regular local file"),
+            (self.path, "exceeds the 10 MiB size limit"),
+        ):
+            with self.subTest(path=path):
+                status, stdout, stderr = run_cli("--html", str(path))
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn("[ERROR]", stderr)
+                self.assertIn(error, stderr)
+                self.assertNotIn("\x1b", stderr)
+
+    def test_parser_error_is_sanitized(self):
+        with patch(
+            "html_reader.BeautifulSoup", side_effect=ParserRejectedMarkup("raw detail")
+        ):
+            status, stdout, stderr = self.inspect(b"<html>")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("Could not decode or parse the HTML document.", stderr)
+        self.assertNotIn("raw detail", stderr)
+
+    def test_overlong_decimal_character_reference_is_sanitized(self):
+        if not hasattr(sys, "set_int_max_str_digits"):
+            self.skipTest("Python has no configurable integer conversion limit")
+        limit = sys.int_info.str_digits_check_threshold
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(limit)
+
+        status, stdout, stderr = self.inspect(b"<p>&#" + b"9" * (limit + 1) + b";</p>")
+
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertEqual(
+            stderr.splitlines()[-1],
+            f"[ERROR] Could not inspect {str(self.path)!a}: "
+            "Could not decode or parse the HTML document.",
+        )
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn("Exceeds the limit", stderr)
+
+    def test_invalid_args_fail_before_file_access(self):
+        with patch("html_reader.read_local_bytes") as read:
+            for other in (
+                ("--html", "another.html"),
+                ("--openapi", "spec.json"),
+                ("--openapi-method", "GET"),
+                ("--openapi-path", "/items"),
+                ("--request", "postman-echo"),
+                ("--param", "topic=test"),
+                ("--json", "{}"),
+                ("--save-response", "out.json"),
+                ("--read-response", "snapshot.json"),
+                ("--compare-responses", "before.json", "after.json"),
+                ("--limit", "1"),
+                ("--offset", "0"),
+                ("--export-json", "out.json"),
+                ("--inspect",),
+                ("--version",),
+            ):
+                with self.subTest(other=other):
+                    status, stdout, stderr = run_cli("--html", str(self.path), *other)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("error:", stderr)
+            status, stdout, stderr = run_cli("--html")
+            self.assertEqual((status, stdout), (2, ""))
+            self.assertIn("error:", stderr)
+        read.assert_not_called()
+
+    def test_report_limit_keeps_counts_and_footer(self):
+        with patch("html_reader.MAX_REPORT_BYTES", 400):
+            status, stdout, _ = self.inspect(b"<h1>Heading</h1>" * 100)
+        self.assertEqual(status, 0)
+        _, _, overview = stdout.partition("\n")
+        self.assertLessEqual(len(overview.encode()), 400)
+        self.assertIn("headings: 100", overview)
+        self.assertIn("Report truncated", overview)
+        self.assertTrue(overview.endswith("No requests sent.\n"))
 
 
 class ExistingModeTests(unittest.TestCase):

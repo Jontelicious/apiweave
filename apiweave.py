@@ -1,4 +1,4 @@
-"""Inspect API documentation, send a demo GET or JSON POST, or run PokéAPI."""
+"""Inspect local documents, send a demo GET or JSON POST, or run PokéAPI."""
 
 import argparse
 import hashlib
@@ -21,6 +21,7 @@ from urllib.parse import urlencode, urlsplit
 import requests
 from urllib3.exceptions import ReadTimeoutError
 
+from html_reader import HTMLReaderError, inspect_html
 from openapi_reader import OpenAPIError, inspect_openapi
 from response_snapshot import (
     MAX_SNAPSHOT_BYTES,
@@ -71,10 +72,11 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 BANNER = f"""\
     .----------------------------------------------------.
-  o | APIWeave v{VERSION} / API interaction toolkit          | o
+  o | APIWeave v{VERSION:<40} | o
+  o | {"API & Web Data Inspection Toolkit":<50} | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -480,6 +482,14 @@ def file_path(value):
     return Path(value)
 
 
+def print_offline_overview(heading, overview):
+    encoding = sys.stdout.encoding
+    if encoding and encoding.lower() != "utf-8":
+        overview = overview.encode(encoding, "backslashreplace").decode(encoding)
+    print(colour_text(heading, LAVENDER, sys.stdout))
+    print(overview)
+
+
 def run_openapi(path, method=None, path_filter=None):
     try:
         overview = inspect_openapi(path, method, path_filter)
@@ -487,11 +497,18 @@ def run_openapi(path, method=None, path_filter=None):
         message = error.strerror if isinstance(error, OSError) else str(error)
         report("[ERROR]", f"Could not inspect {str(path)!a}: {message}", RED)
         return 1
-    encoding = sys.stdout.encoding
-    if encoding and encoding.lower() != "utf-8":
-        overview = overview.encode(encoding, "backslashreplace").decode(encoding)
-    print(colour_text("OFFLINE OPENAPI INSPECTION", LAVENDER, sys.stdout))
-    print(overview)
+    print_offline_overview("OFFLINE OPENAPI INSPECTION", overview)
+    return 0
+
+
+def run_html(path):
+    try:
+        overview = inspect_html(path)
+    except (OSError, HTMLReaderError) as error:
+        message = error.strerror if isinstance(error, OSError) else str(error)
+        report("[ERROR]", f"Could not inspect {str(path)!a}: {message}", RED)
+        return 1
+    print_offline_overview("OFFLINE HTML INSPECTION", overview)
     return 0
 
 
@@ -798,14 +815,24 @@ def run_request(
 
 def main(argv=None):
     parser = BannerParser(
-        description="Inspect local OpenAPI or response snapshots, send a demo request, "
-        "or follow the PokéAPI chain.",
+        description="Inspect local HTML, OpenAPI, or response snapshots, send a demo "
+        "request, or follow the PokéAPI chain.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         exit_on_error=False,
     )
     if hasattr(parser, "color"):
         parser.color = False
+    # Keep the existing --help abbreviation now that --html also starts with --h.
+    parser.add_argument("--h", action="help", help=argparse.SUPPRESS)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--html",
+        type=file_path,
+        action="append",
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Inspect a local HTML document without network access",
+    )
     modes.add_argument(
         "--openapi",
         type=file_path,
@@ -912,6 +939,12 @@ def main(argv=None):
             parser.usage_error("--version cannot be combined with other options")
         print(f"APIWeave {VERSION}")
         return 0
+    html = args.get("html")
+    if html:
+        if len(html) != 1:
+            parser.usage_error("--html may be specified only once")
+        if len(args) != 1:
+            parser.usage_error("--html cannot be combined with other options")
     openapi = args.get("openapi")
     if openapi is not None and len(openapi) > 1:
         parser.usage_error("--openapi may be specified only once")
@@ -998,6 +1031,8 @@ def main(argv=None):
         except ValueError as error:
             parser.usage_error(str(error))
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
+    if html:
+        return run_html(html[0])
     if openapi is not None:
         return run_openapi(openapi, openapi_method, openapi_path)
     if read_response or compare_responses:

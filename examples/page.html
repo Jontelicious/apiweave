@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Moonbeam Library</title>
+  <meta name="description" content="A fictional library and its sample catalogue.">
+  <meta property="og:title" content="Moonbeam Library">
+</head>
+<body>
+  <header>
+    <h1>Moonbeam Library</h1>
+    <nav>
+      <a href="#catalogue">Catalogue</a>
+      <a href="hours.html">Opening hours</a>
+      <a href="https://library.example/visit">Visitor guide</a>
+    </nav>
+  </header>
+  <main>
+    <section id="catalogue">
+      <h2>Catalogue</h2>
+      <form method="get" action="/search">
+        <label for="query">Search books</label>
+        <input id="query" name="q" type="search" value="Sample query">
+        <button type="submit">Search</button>
+      </form>
+      <table>
+        <caption>Featured books</caption>
+        <thead>
+          <tr><th>Title</th><th>Shelf</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Cloud Maps</td><td>Travel</td></tr>
+          <tr><td>The Clockwork Garden</td><td>Fiction</td></tr>
+        </tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Library accounts</h2>
+      <h3>Member sign-in</h3>
+      <form method="post" action="/login" enctype="application/x-www-form-urlencoded">
+        <label for="member">Member name</label>
+        <input id="member" name="member" type="text">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password">
+        <button type="submit">Sign in</button>
+      </form>
+    </section>
+  </main>
+  <footer>
+    <a href="mailto:hello@library.example">Contact the library</a>
+  </footer>
+</body>
+</html>

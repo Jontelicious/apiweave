@@ -1,9 +1,10 @@
-# APIWeave v1.0.0
+# APIWeave v1.1.0
 
-APIWeave is a lightweight Python terminal tool for inspecting API documentation
-and working with API responses. It reads local OpenAPI documents offline,
-sends individual public demo requests, and demonstrates a live request chain by
-displaying a Pokémon's evolution family.
+**API & Web Data Inspection Toolkit**
+
+APIWeave is a lightweight Python terminal tool for inspecting API documentation,
+API responses, and local HTML. It sends individual public demo requests and
+demonstrates a live request chain by displaying a Pokémon's evolution family.
 
 ## Features
 
@@ -15,7 +16,8 @@ displaying a Pokémon's evolution family.
   filtering.
 - Offline inspection and comparison of `apiweave-response-v1` response
   snapshots, including snapshots from earlier APIWeave versions.
-- One runtime dependency: `requests`.
+- Offline inspection of local HTML documents.
+- Two direct runtime dependencies: `requests` and `beautifulsoup4`.
 
 ## Assignment and status
 
@@ -56,6 +58,7 @@ python apiweave.py --request postman-echo
 python apiweave.py --openapi examples/openapi.json
 python apiweave.py --openapi examples/openapi.json --openapi-method GET
 python apiweave.py --openapi examples/openapi.json --openapi-path /species
+python apiweave.py --html examples/page.html
 python apiweave.py --version
 python apiweave.py --help
 ```
@@ -83,13 +86,15 @@ python apiweave.py --help
   31 ASCII letters, digits, or `!#$&^_.+-` characters.
 - `--openapi-path PATH`: with `--openapi`, show only operations whose
   documented path equals `PATH` exactly. The value must start with `/`.
+- `--html FILE`: inspect one local HTML document offline. Standalone mode.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
-- `--version`: print `APIWeave 1.0.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.1.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
-PokéAPI is the default. `--request` and `--openapi` are mutually exclusive.
-Neither accepts `--limit`, `--offset`, `--export-json`, or `--inspect`.
+PokéAPI is the default. The other modes (`--request`, `--openapi`, `--html`,
+`--read-response`, and `--compare-responses`) are mutually exclusive and do
+not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
 
 `--openapi-method` and `--openapi-path` require `--openapi` and are rejected in
 every other mode. Using both filters selects the operations that match both
@@ -135,6 +140,7 @@ python apiweave.py --openapi examples/openapi.json --openapi-method GET --openap
 python apiweave.py --openapi examples/openapi.json --openapi-path /legacy
 python apiweave.py --read-response examples/response-before.json
 python apiweave.py --compare-responses examples/response-before.json examples/response-after.json
+python apiweave.py --html examples/page.html
 ```
 
 `examples/openapi.json` demonstrates shared path-level parameters, inline
@@ -142,9 +148,10 @@ operation parameters, and filtering. It also contains `/legacy`, a path item
 with only path-level metadata and no operations: path-only filtering skips it
 and reports `No matching operations.` `examples/response-before.json` and
 `examples/response-after.json` are valid `apiweave-response-v1` snapshots whose
-comparison reports separate metadata and response changes. All example data is
-fictional; the files contain no credentials, private service information, or
-captured personal data.
+comparison reports separate metadata and response changes. `examples/page.html`
+is a fictional library page with a GET search form, POST login form, and catalogue
+table. All example data is fictional; the files contain no credentials, private
+service information, or captured personal data.
 
 ### PokéAPI example output
 
@@ -152,7 +159,8 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.0.0 / API interaction toolkit          | o
+  o | APIWeave v1.1.0                                    | o
+  o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
@@ -419,6 +427,52 @@ Components:
 Documented behavior only. No requests sent.
 ```
 
+## Offline HTML inspection
+
+```bash
+python apiweave.py --html examples/page.html
+```
+
+`--html FILE` accepts one regular local file up to 10 MiB. The report shows the
+title, document language, encoding, meta tags, H1–H6 headings in document
+order, link text and declared destinations, form attributes and field names/types,
+table structure, and counts of semantic elements such as `nav` and `main`.
+It also counts paragraphs, images and scripts.
+
+The declared encoding comes from the first reported `meta charset` or legacy
+`http-equiv="content-type"` charset declaration. The detected encoding is the
+one Beautiful Soup used to decode the bytes. Its heuristics consider byte-order
+marks, declarations and fallback encodings. Missing, unknown or incorrect
+declarations may still produce a report, sometimes with garbled text. The
+report flags replacement characters inserted by the decoder when Beautiful
+Soup reports them. A literal `�` already in the document is ordinary text.
+A file containing only a recognized UTF-8, UTF-16, or UTF-32 byte-order mark
+reports that encoding; for a zero-byte file the encoding is unavailable.
+If Beautiful Soup cannot decode or parse the document, the command exits `1`
+with an error on stderr.
+
+The report shows form `action`, `method` and `enctype` as declared, without
+inferring defaults. It lists `input`, `select`, `textarea` and `button`
+controls, including controls linked to a form by a matching `form` ID.
+Field values and control contents, including textarea text, are omitted.
+Elements inside controls contribute to structural totals but do not get detail
+entries. The report notes when the totals include entries omitted from detail.
+Other text, metadata and declared URLs can themselves contain sensitive data.
+Link and form destinations stay relative if declared that way.
+
+Tables show captions, `th` text, row counts, and the maximum number of cells
+in any one row. Each table counts its own rows; nested tables are reported
+separately. `rowspan` and `colspan` do not expand the counts into a grid.
+Beautiful Soup uses Python's built-in `html.parser`; malformed markup is
+handled on a best-effort basis, and the parsed structure can differ from a
+browser's. Empty or sparse documents can still produce a report.
+
+Untrusted text is escaped for terminal display. Long labels and large detail
+groups can be shortened, and reports are capped at 256 KiB before terminal
+encoding, with a truncation notice. Inspection does not modify inputs, create
+cache files, send requests, load resources, run scripts, follow links, or
+submit forms.
+
 ## How the requests depend on each other
 
 1. Request `https://pokeapi.co/api/v2/pokemon-species/` with `limit` and `offset`.
@@ -448,12 +502,14 @@ APIWeave is a single-command terminal application with no packaging layer:
   filtering, and terminal-safe report rendering.
 - `response_snapshot.py` — snapshot validation, structural reading, and
   comparison.
+- `html_reader.py` — offline HTML parsing and bounded terminal reports.
 
 The fixed demo operations use Python's standard-library `http.client` with a
 custom streaming response class. The PokéAPI workflow uses the `requests`
-package, the only runtime dependency. All reports are size-bounded and escaped
-for safe terminal display, error messages are sanitized, and the tool performs
-only the documented, fixed requests against public demo services.
+package. The HTML reader uses `beautifulsoup4` with the built-in `html.parser`.
+All reports are size-bounded and escaped for safe terminal display, error
+messages are sanitized, and the tool performs only the documented, fixed
+requests against public demo services.
 
 ## Testing and development
 
@@ -471,14 +527,13 @@ ruff check .
 ruff format --check .
 ```
 
-The application's only runtime dependency is `requests`
-(`requirements.txt`). The virtual environment, Ruff, and the test suite are
-not needed to run APIWeave.
+The application's direct runtime dependencies are pinned in `requirements.txt`.
+The virtual environment, Ruff, and the test suite are not needed to run APIWeave.
 
 ## Python compatibility
 
 - AgentVM: CPython 3.14.10 — verified for this release.
-- Linux Mint: CPython 3.12.3 — verified for this release.
+- Linux Mint: CPython 3.12.3 — verified for v1.0.0.
 - Python 3.10 is the intended minimum. Compatibility with 3.10 and 3.11 has
   not been verified for this release.
 
@@ -486,8 +541,8 @@ not needed to run APIWeave.
 
 - **Cannot create the virtual environment:** Check `python3 --version` and make
   sure your distribution's `venv` support is installed (`python3-venv` on Linux Mint).
-- **`No module named 'requests'`:** Activate `.venv`, then rerun
-  `python -m pip install -r requirements.txt`.
+- **`No module named 'requests'` or `No module named 'bs4'`:** Activate `.venv`,
+  then rerun `python -m pip install -r requirements.txt`.
 - **No species found:** Try a smaller `--offset`, such as `0`.
 - **TLS configuration error:** Check the CA bundle path configured through
   `REQUESTS_CA_BUNDLE` or `CURL_CA_BUNDLE`. Certificate verification stays enabled.

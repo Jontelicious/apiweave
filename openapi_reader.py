@@ -68,16 +68,20 @@ def invalid_constant(value):
     raise OpenAPIError(f"Invalid JSON constant: {value}.")
 
 
-def load_openapi(path):
+def read_local_bytes(path, limit, error_type):
     # Nonblocking open lets us reject pipes before attempting to read them.
     descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise OpenAPIError("Expected a regular local file.")
+            raise error_type("Expected a regular local file.")
         with os.fdopen(descriptor, "rb", closefd=False) as file:
-            data = file.read(MAX_BYTES + 1)
+            return file.read(limit + 1)
     finally:
         os.close(descriptor)
+
+
+def load_openapi(path):
+    data = read_local_bytes(path, MAX_BYTES, OpenAPIError)
     if len(data) > MAX_BYTES:
         raise OpenAPIError("Document exceeds the 10 MiB size limit.")
     try:
