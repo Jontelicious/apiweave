@@ -1,0 +1,15 @@
+# Example Documentation
+
+> Synthetic documentation for a sample project.
+
+Base URL: https://example.com/docs/
+
+## Guides
+
+Use these guides to learn the basics.
+
+- [Getting started](./start.md): Overview and first steps.
+
+## Optional
+
+- [Changelog](https://example.com/docs/changelog)

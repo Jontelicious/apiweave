@@ -1,0 +1,7 @@
+# Synthetic security contact
+Contact: mailto:security@example.com
+Contact: https://example.com/security#report
+Expires: 2099-12-31T23:59:59Z
+Preferred-Languages: en, sv
+Canonical: https://example.com/.well-known/security.txt
+Policy: https://example.com/security#policy

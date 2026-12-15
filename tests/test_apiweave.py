@@ -1959,7 +1959,7 @@ class HtmlExtractionTests(unittest.TestCase):
         self.assertEqual(run_cli("--h"), (status, stdout, stderr))
         for flag in ("--select SELECTOR", "--attr ATTRIBUTE", "--tables"):
             self.assertIn(flag, stdout)
-        self.assertEqual(run_cli("--v"), (0, "APIWeave 1.3.0\n", ""))
+        self.assertEqual(run_cli("--v"), (0, "APIWeave 1.4.0\n", ""))
         self.path.write_bytes(b"<title>Example</title>")
         self.assertEqual(run_cli("--ht", str(self.path)), self.extract())
         for flag in ("--s", "--sa", "--save-response"):

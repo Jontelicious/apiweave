@@ -1,10 +1,11 @@
-# APIWeave v1.3.0
+# APIWeave v1.4.0
 
 **API & Web Data Inspection Toolkit**
 
 APIWeave is a lightweight Python terminal tool for inspecting API documentation,
-API responses, and local HTML. It sends individual public demo requests and
-demonstrates a live request chain by displaying a Pokémon's evolution family.
+API responses, local HTML, and website metadata. It sends individual public
+demo requests and demonstrates a live request chain by displaying a Pokémon's
+evolution family.
 
 ## Features
 
@@ -17,6 +18,8 @@ demonstrates a live request chain by displaying a Pokémon's evolution family.
 - Offline inspection and comparison of `apiweave-response-v1` response
   snapshots, including snapshots from earlier APIWeave versions.
 - Offline HTML inspection and structured extraction with JSON and CSV export.
+- Offline website metadata inspection for `robots.txt`, `security.txt`,
+  `llms.txt`, and XML sitemaps and sitemap indexes.
 - Two direct runtime dependencies: `requests` and `beautifulsoup4`.
 
 ## Assignment and status
@@ -59,6 +62,11 @@ python apiweave.py --openapi examples/openapi.json
 python apiweave.py --openapi examples/openapi.json --openapi-method GET
 python apiweave.py --openapi examples/openapi.json --openapi-path /species
 python apiweave.py --html examples/page.html
+python apiweave.py --metadata robots examples/robots.txt
+python apiweave.py --metadata security examples/security.txt
+python apiweave.py --metadata llms examples/llms.txt
+python apiweave.py --metadata sitemap examples/sitemap.xml
+python apiweave.py --metadata sitemap examples/sitemap-index.xml
 python apiweave.py --version
 python apiweave.py --help
 ```
@@ -92,14 +100,16 @@ python apiweave.py --help
 - `--tables`: extract table rows and cells. Use with `--html` instead of `--select`.
 - `--output FILE --format json|csv`: export HTML extraction to a new file.
   Requires `--html` with `--select` or `--tables`.
+- `--metadata TYPE FILE`: inspect one local website metadata document. Use
+  `robots`, `security`, `llms`, or `sitemap` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, modes, and defaults without network access.
-- `--version`: print `APIWeave 1.3.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.4.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
 PokéAPI is the default. The other modes (`--request`, `--openapi`, `--html`,
-`--read-response`, and `--compare-responses`) are mutually exclusive and do
-not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
+`--metadata`, `--read-response`, and `--compare-responses`) are mutually
+exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
 
 `--openapi-method` and `--openapi-path` require `--openapi` and are rejected in
 every other mode. Using both filters selects the operations that match both
@@ -164,7 +174,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.3.0                                    | o
+  o | APIWeave v1.4.0                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
@@ -560,6 +570,76 @@ Existing files and symlinks are never replaced. Exported files have mode
 `0600` or stricter. Export uses the same offline extraction rules, including
 control exclusion and the selector depth limit.
 
+## Offline website metadata inspection
+
+The five commands in [Usage](#usage) read synthetic example files from the
+repository. For example, `python apiweave.py --metadata sitemap examples/sitemap-index.xml`
+prints:
+
+```text
+OFFLINE WEBSITE METADATA INSPECTION
+Document: sitemapindex
+Entries: 1
+Sitemap 1:
+  loc: https://example.com/sitemap.xml
+  lastmod: 2026-01-15
+
+Documented metadata only. No requests sent.
+```
+
+- **`robots.txt`** ([RFC 9309](https://www.rfc-editor.org/rfc/rfc9309)):
+  shows user-agent groups, declared `Allow` and `Disallow` rules (including
+  empty rules), and `Sitemap` declarations. It ignores rules before the first
+  user agent, nonempty rules that do not start with `/`, and unknown records.
+  Comments, blank lines, and ignored records do not split groups. It does not
+  evaluate crawler permissions for a URL.
+- **`security.txt`** ([RFC 9116](https://www.rfc-editor.org/rfc/rfc9116)):
+  shows recognized field syntax in source order, including repeated and
+  extension fields. It preserves URI fragments, flags missing `Contact` and
+  `Expires` fields, and classifies [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339)
+  expirations against UTC. Invalid or unrepresentable timestamps are labeled
+  in the report. [OpenPGP](https://www.rfc-editor.org/rfc/rfc9580#section-7)
+  cleartext envelopes are checked for structure and dash escaping is removed
+  from the signed text. ASCII whitespace in the encoded armor data is ignored.
+  Malformed or incomplete envelopes are rejected.
+  Signatures are always labeled **unverified**; no signature, checksum, key or
+  signer identity is verified.
+- **`llms.txt`** ([llms.txt v2.1 proposal](https://llmstxt.org/), not a formal
+  standard): shows a level-one ATX title, its blockquote summary, an optional
+  standalone `Base URL: VALUE` before the sections, and level-two sections
+  (including `Optional`) with plain-text paragraphs. Simple Markdown bullet
+  links can include `: description` text. The Base URL and relative or absolute
+  link destinations are displayed as declared, subject to report limits.
+  Backtick and tilde fenced code blocks are skipped. Nested Markdown, reference
+  links and complex link destinations are outside the supported subset.
+  The example includes `Base URL: https://example.com/docs/` and reports
+  `Description: Use these guides to learn the basics.` under `Guides`. Its
+  `./start.md` link stays relative.
+- **XML sitemap** ([Sitemaps protocol](https://www.sitemaps.org/protocol.html)):
+  shows the entry count and direct fields from `urlset` or `sitemapindex`.
+  It recognizes the standard Sitemaps Protocol namespace and accepts
+  unnamespaced documents for compatibility.
+  It shows `loc` and `lastmod`, plus `changefreq` and `priority` for URL
+  entries. Extensions are ignored in the report. It does not validate the
+  full schema, URLs, dates or host restrictions.
+
+The mode reads one regular file as UTF-8 (optional UTF-8 BOM). The three text
+formats are limited to **512 KiB** each. Sitemaps are limited to **1 MiB**,
+**32 element levels** (root at level 1), and **20,000 elements**, including
+extension elements. The XML reader rejects unsupported encodings, NUL
+characters, DTDs and custom entity declarations before parsing, and enforces
+depth and count while parsing. It requires the linked Expat library to be
+**2.7.2 or newer**. An older Expat blocks only sitemap inspection; check the
+runtime version with `python -c 'from xml.parsers.expat import EXPAT_VERSION; print(EXPAT_VERSION)'`.
+
+Reports escape terminal control characters and bound individual values and
+the UTF-8 report body (**256 KiB** including the footer). These limits reduce
+exposure but do not establish comprehensive CPU or memory guarantees.
+Inspection performs no network operations, follows no declared resources
+and does not write to the supplied file. Exit codes: `0` for an inspected
+document (possibly with findings), `1` for an input or inspection error, and
+`2` for invalid CLI use.
+
 ## How the requests depend on each other
 
 1. Request `https://pokeapi.co/api/v2/pokemon-species/` with `limit` and `offset`.
@@ -590,6 +670,7 @@ APIWeave is a single-command terminal application with no packaging layer:
 - `response_snapshot.py` — snapshot validation, structural reading, and
   comparison.
 - `html_reader.py` — offline HTML inspection, extraction, and bounded reports.
+- `metadata_reader.py` — offline website metadata readers and bounded reports.
 
 The fixed demo operations use Python's standard-library `http.client` with a
 custom streaming response class. The PokéAPI workflow uses the `requests`
@@ -620,7 +701,10 @@ The virtual environment, Ruff, and the test suite are not needed to run APIWeave
 ## Python compatibility
 
 - AgentVM: v1.3.0 regression suite verified on CPython 3.14.10.
-- Linux Mint: v1.2.0 verified on CPython 3.12.3. v1.3.0 verification is pending.
+- Linux Mint: v1.2.0 and v1.3.0 verified on CPython 3.12.3. v1.3.0 had 81 passing tests
+  (`MINT_V130_VERIFICATION=PASS`). Evidence: `APIWeave-v130-Mint-tUp6EG.log`,
+  SHA-256 `c19d3a347d738b532b5fc92e0bd52de80ca0d4613d8eee4926440aa63bcbd13b`.
+  v1.4.0 Mint verification is pending.
 - Python 3.10 is the intended minimum. Compatibility with 3.10 and 3.11 has
   not been verified for this release.
 

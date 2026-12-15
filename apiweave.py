@@ -30,6 +30,8 @@ from html_reader import (
     inspect_html,
     load_html,
 )
+from metadata_reader import PARSERS as METADATA_PARSERS
+from metadata_reader import MetadataError, inspect_metadata
 from openapi_reader import OpenAPIError, inspect_openapi
 from response_snapshot import (
     MAX_SNAPSHOT_BYTES,
@@ -80,7 +82,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION:<40} | o
@@ -509,6 +511,18 @@ def run_openapi(path, method=None, path_filter=None):
     return 0
 
 
+def run_metadata(kind, path):
+    """Print a local metadata report or a sanitized inspection error."""
+    try:
+        overview = inspect_metadata(kind, path)
+    except (OSError, MetadataError) as error:
+        message = error.strerror if isinstance(error, OSError) else str(error)
+        report("[ERROR]", f"Could not inspect {str(path)!a}: {message}", RED)
+        return 1
+    print_offline_overview("OFFLINE WEBSITE METADATA INSPECTION", overview)
+    return 0
+
+
 def run_html_export(path, destination, output_format, selector, attribute):
     try:
         message = new_file_destination_error(destination)
@@ -876,8 +890,8 @@ def run_request(
 
 def main(argv=None):
     parser = BannerParser(
-        description="Inspect local HTML, OpenAPI, or response snapshots, send a demo "
-        "request, or follow the PokéAPI chain.",
+        description="Inspect local HTML, website metadata, OpenAPI, or response "
+        "snapshots, send a demo request, or follow the PokéAPI chain.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         exit_on_error=False,
     )
@@ -886,6 +900,14 @@ def main(argv=None):
     # Keep the existing --help abbreviation now that --html also starts with --h.
     parser.add_argument("--h", action="help", help=argparse.SUPPRESS)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--metadata",
+        nargs=2,
+        action="append",
+        metavar=("TYPE", "FILE"),
+        default=argparse.SUPPRESS,
+        help="Inspect local website metadata: robots, security, llms, or sitemap",
+    )
     modes.add_argument(
         "--html",
         type=file_path,
@@ -1044,6 +1066,23 @@ def main(argv=None):
             parser.usage_error("--version cannot be combined with other options")
         print(f"APIWeave {VERSION}")
         return 0
+    metadata = args.get("metadata")
+    if metadata:
+        if len(metadata) != 1 or args.keys() != {"metadata"}:
+            parser.usage_error(
+                "--metadata must be specified once, without other options"
+            )
+        kind, filename = metadata[0]
+        if kind not in METADATA_PARSERS:
+            parser.usage_error(
+                "--metadata TYPE must be robots, security, llms, or sitemap"
+            )
+        try:
+            if "\0" in filename:
+                raise argparse.ArgumentTypeError("expected a file path without NUL")
+            metadata_path = file_path(filename)
+        except argparse.ArgumentTypeError as error:
+            parser.usage_error(str(error))
     html = args.get("html")
     html_options = {"select", "attr", "tables", "output", "format"}
     selector = attribute = None
@@ -1173,6 +1212,8 @@ def main(argv=None):
         except ValueError as error:
             parser.usage_error(str(error))
     print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
+    if metadata:
+        return run_metadata(kind, metadata_path)
     if html:
         return run_html(
             html[0],

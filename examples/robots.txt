@@ -1,0 +1,9 @@
+# Synthetic crawler rules
+User-agent: ExampleBot
+Disallow: /private/
+Allow: /private/public$
+
+User-agent: *
+Disallow:
+
+Sitemap: https://example.com/sitemap.xml
