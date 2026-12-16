@@ -1292,7 +1292,7 @@ class JsonInspectionTests(unittest.TestCase):
             XDG_CACHE_HOME=str(self.directory / "cache"),
         )
         for args, expected, message in (
-            (("--version",), 0, "APIWeave 1.7.0"),
+            (("--version",), 0, "APIWeave 1.8.0"),
             (("--help",), 0, "--read-json FILE"),
             (
                 ("--read-json=./" + self.path.name, "--json-path", "/data/0"),
@@ -1548,6 +1548,427 @@ class SnapshotAnalysisTests(unittest.TestCase):
             stdout.endswith("Report truncated at 256 KiB; results are incomplete.\n")
         )
         self.assertLessEqual(len(stdout.encode()), 256 * 1024)
+
+
+class JsonComparisonTests(unittest.TestCase):
+    """Exercise general offline JSON comparison and its CLI contract."""
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.before = self.directory / "before.json"
+        self.after = self.directory / "after.json"
+        self.examples = Path(__file__).resolve().parents[1] / "examples"
+        for target in (
+            "apiweave.HTTPSConnection",
+            "apiweave.request_tls_context",
+            "apiweave.requests.Session",
+            "apiweave.run_pokeapi",
+            "apiweave.run_request",
+            "socket.socket",
+            "socket.getaddrinfo",
+        ):
+            patcher = patch(target, side_effect=AssertionError("Unexpected network"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def write(self, path, data):
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def compare(self, *extra):
+        return run_cli("--compare-json", str(self.before), str(self.after), *extra)
+
+    def assert_inputs_preserved(self, originals):
+        self.assertEqual((self.before.read_bytes(), self.after.read_bytes()), originals)
+        self.assertEqual(
+            sorted(path.name for path in self.directory.iterdir()),
+            ["after.json", "before.json"],
+        )
+
+    def test_identical_root_types_and_boolean_distinction(self):
+        for value in ({}, [], "", 0, True, None, {"a": [1, {"b": None}]}):
+            with self.subTest(value=value):
+                self.write(self.before, value)
+                self.write(self.after, value)
+                originals = (self.before.read_bytes(), self.after.read_bytes())
+                status, stdout, stderr = self.compare()
+                self.assertEqual(status, 0)
+                self.assertNotIn("[ERROR]", stderr)
+                self.assertEqual(
+                    stdout,
+                    'OFFLINE JSON COMPARISON\nSelected path: ""\n'
+                    "JSON changes:\nNo differences.\n",
+                )
+                self.assert_inputs_preserved(originals)
+        for before, after, expected in (
+            (1, 1.0, "No differences."),
+            (0, False, 'Changed "": number to boolean'),
+            (True, 1, 'Changed "": boolean to number'),
+        ):
+            with self.subTest(expected=expected):
+                self.write(self.before, before)
+                self.write(self.after, after)
+                status, stdout, _ = self.compare()
+                self.assertEqual(status, 0)
+                self.assertEqual(stdout.split("JSON changes:\n")[1], expected + "\n")
+
+    def test_added_removed_changed_fields_and_type_changes(self):
+        self.write(
+            self.before,
+            {"gone": [1], "list": ["old-value", False, 7], "same": {"a": 1, "b": 2}},
+        )
+        self.write(
+            self.after,
+            {
+                "new/key~": {"child": 1},
+                "list": ["new-value", 0],
+                "same": {"b": 2, "a": 1.0},
+            },
+        )
+        originals = (self.before.read_bytes(), self.after.read_bytes())
+        status, stdout, stderr = self.compare()
+        self.assertEqual(status, 0)
+        self.assertNotIn("[ERROR]", stderr)
+        self.assertEqual(
+            stdout,
+            "OFFLINE JSON COMPARISON\n"
+            'Selected path: ""\n'
+            "JSON changes:\n"
+            'Removed "/gone" (array)\n'
+            'Changed "/list/0" (string)\n'
+            'Changed "/list/1": boolean to number\n'
+            'Removed "/list/2" (number)\n'
+            'Added "/new~1key~0" (object)\n',
+        )
+        for value in ("old-value", "new-value", "child"):
+            self.assertNotIn(value, stdout + stderr)
+        self.assert_inputs_preserved(originals)
+
+    def test_positional_arrays_and_root_type_changes(self):
+        for before, after, expected in (
+            (
+                ["a", "b"],
+                ["b", "a", None],
+                'Changed "/0" (string)\nChanged "/1" (string)\nAdded "/2" (null)',
+            ),
+            (None, {}, 'Changed "": null to object'),
+            ({"b": 1.0, "a": 2}, {"a": 2, "b": 1}, "No differences."),
+        ):
+            with self.subTest(expected=expected):
+                self.write(self.before, before)
+                self.write(self.after, after)
+                status, stdout, _ = self.compare()
+                self.assertEqual(status, 0)
+                self.assertEqual(stdout.split("JSON changes:\n")[1], expected + "\n")
+
+    def test_pointer_selection_keeps_document_root_prefix(self):
+        self.write(self.before, {"data": [1, 2], "meta": {"a": 1}})
+        self.write(self.after, {"data": [1, 3], "meta": {"a": 1}})
+        for pointer, expected in (
+            (
+                "",
+                (
+                    'OFFLINE JSON COMPARISON\nSelected path: ""\nJSON changes:\n'
+                    'Changed "/data/1" (number)\n'
+                ),
+            ),
+            (
+                "/data",
+                (
+                    'OFFLINE JSON COMPARISON\nSelected path: "/data"\nJSON changes:\n'
+                    'Changed "/data/1" (number)\n'
+                ),
+            ),
+            (
+                "/meta",
+                (
+                    'OFFLINE JSON COMPARISON\nSelected path: "/meta"\nJSON changes:\n'
+                    "No differences.\n"
+                ),
+            ),
+        ):
+            with self.subTest(pointer=pointer):
+                status, stdout, stderr = self.compare("--json-path", pointer)
+                self.assertEqual(status, 0)
+                self.assertNotIn("[ERROR]", stderr)
+                self.assertEqual(stdout, expected)
+
+    def test_pointer_escapes_slash_tilde_and_empty_keys(self):
+        self.write(self.before, {"a/b": 1, "c~d": {"x": 1}, "": 2})
+        self.write(self.after, {"a/b": 3, "c~d": {"x": 2}, "": 3})
+        status, stdout, _ = self.compare("--json-path", "")
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            stdout.split("JSON changes:\n")[1],
+            'Changed "/" (number)\n'
+            'Changed "/a~1b" (number)\n'
+            'Changed "/c~0d/x" (number)\n',
+        )
+
+    def test_pointer_must_resolve_in_both_documents(self):
+        self.write(self.before, {"data": [1]})
+        self.write(self.after, {"other": 1})
+        status, stdout, stderr = self.compare("--json-path", "/data")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("FILE: JSON Pointer does not resolve in this document.", stderr)
+        self.assertNotIn("/data", stderr)
+        status, stdout, stderr = self.compare("--json-path", "/other")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("FILE: JSON Pointer does not resolve in this document.", stderr)
+        self.assertNotIn("/other", stderr)
+
+    def test_documents_are_fully_validated_before_comparison(self):
+        for data, label, message in (
+            (b'{"data":[1],"x":1,"x":2}', "AFTER: ", "Duplicate JSON object key."),
+            (b"NaN", "AFTER: ", "JSON numbers must be finite."),
+            (b"\xff", "AFTER: ", "Document must contain valid UTF-8 JSON."),
+            (BOM_UTF8 + b"{}", "AFTER: ", "Document must contain valid UTF-8 JSON."),
+            (b'{"broken":', "AFTER: ", "Document must contain valid UTF-8 JSON."),
+        ):
+            with self.subTest(data=data):
+                self.write(self.before, {"data": [1]})
+                self.after.write_bytes(data)
+                status, stdout, stderr = self.compare("--json-path", "/data")
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn(label + message, stderr)
+
+    def test_validation_depth_boundary_and_rejection(self):
+        deepest = 'Changed "/' + "0/" * 511 + '0" (number)\n'
+        self.before.write_text("[" * 512 + "1" + "]" * 512, encoding="utf-8")
+        self.after.write_text("[" * 512 + "2" + "]" * 512, encoding="utf-8")
+        status, stdout, stderr = self.compare()
+        self.assertEqual(status, 0)
+        self.assertNotIn("[ERROR]", stderr)
+        self.assertEqual(stdout.split("JSON changes:\n")[1], deepest)
+        self.after.write_text("[" * 512 + "1" + "]" * 512, encoding="utf-8")
+        status, stdout, _ = self.compare()
+        self.assertEqual(stdout.split("JSON changes:\n")[1], "No differences.\n")
+        self.after.write_text("[" * 513 + "1" + "]" * 513, encoding="utf-8")
+        status, stdout, stderr = self.compare()
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("AFTER: JSON document is nested too deeply.", stderr)
+
+    def test_oversized_special_and_missing_inputs(self):
+        self.write(self.before, {"ok": 1})
+        self.after.write_bytes(b" " * (512 * 1024 + 1))
+        status, stdout, stderr = self.compare()
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("AFTER: JSON document exceeds the 512 KiB size limit.", stderr)
+        self.before.unlink()
+        os.mkfifo(self.before)
+        self.write(self.after, {"ok": 1})
+        status, stdout, stderr = self.compare()
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("BEFORE: Expected a regular local file.", stderr)
+        self.before.unlink()
+        status, stdout, stderr = self.compare()
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("BEFORE: Could not read the JSON file.", stderr)
+
+    def test_terminal_safety_and_value_withholding(self):
+        self.write(self.before, {"key/\x1b~\né": "before-secret", "ctrl\x07": [None]})
+        self.write(self.after, {"key/\x1b~\né": "after-secret", "ctrl\x07": [None]})
+        status, stdout, stderr = self.compare()
+        self.assertEqual(status, 0)
+        self.assertNotIn("[ERROR]", stderr)
+        self.assertEqual(
+            stdout.split("JSON changes:\n")[1],
+            'Changed "/key~1\\u001b~0\\n\\u00e9" (string)\n',
+        )
+        for value in ("secret", "\x1b", "\x07"):
+            self.assertNotIn(value, stdout)
+
+    def test_report_truncation_marks_incomplete_output(self):
+        self.write(self.before, {})
+        self.write(self.after, {f"field{i}": 0 for i in range(12000)})
+        status, stdout, _ = self.compare()
+        self.assertEqual(status, 0)
+        self.assertIn('Added "/field0" (number)\n', stdout)
+        self.assertTrue(
+            stdout.endswith("Report truncated at 256 KiB; results are incomplete.\n")
+        )
+        self.assertLessEqual(len(stdout.encode()), 256 * 1024)
+        original = response_snapshot.pointer
+        with (
+            patch("response_snapshot.MAX_REPORT_BYTES", 400),
+            patch("response_snapshot.pointer", wraps=original) as render,
+        ):
+            status, stdout, _ = self.compare()
+        self.assertEqual(status, 0)
+        self.assertIn(response_snapshot.TRUNCATION_NOTICE, stdout)
+        self.assertLessEqual(len(stdout.encode()), 400)
+        self.assertLess(render.call_count, 30)
+
+    def test_invalid_and_repeated_combinations_precede_loading(self):
+        self.write(self.before, {"data": 1})
+        self.write(self.after, {"data": 1})
+        compare = ("--compare-json", str(self.before), str(self.after))
+        cases = [
+            compare + compare,
+            compare + ("--json-path", "/data", "--depth", "1"),
+            compare + ("--depth", "1"),
+            compare + ("--json-path",),
+            compare + ("--json-path", "no-slash"),
+            compare + ("--json-path", "", "--json-path", ""),
+            ("--compare-json", str(self.before)),
+            ("--compare-json",),
+        ]
+        for extra in (
+            ("--depth", "1"),
+            ("--json-path",),
+            ("--json-path", "no-slash"),
+            ("--json-path", "", "--json-path", ""),
+            ("--read-json", "other.json"),
+            ("--read-response", "snapshot.json"),
+            ("--compare-responses", "a.json", "b.json"),
+            ("--request", "postman-echo"),
+            ("--openapi", "spec.json"),
+            ("--html", "page.html"),
+            ("--metadata", "robots", "robots.txt"),
+            ("--limit", "1"),
+            ("--offset", "0"),
+            ("--inspect",),
+            ("--export-json", "out.json"),
+            ("--json", "{}"),
+            ("--param", "topic=test"),
+            ("--save-response", "out.json"),
+            ("--version",),
+        ):
+            cases.append(compare + extra)
+        with (
+            patch("apiweave.load_json") as load_json,
+            patch("apiweave.load_snapshot") as load_snapshot,
+        ):
+            for args in cases:
+                with self.subTest(args=args):
+                    status, stdout, stderr = run_cli(*args)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("error:", stderr)
+                    self.assertNotIn("\0", stderr)
+            for args in (
+                ("--compare-json", "fixture\0secret", str(self.after)),
+                ("--compare-json", str(self.before), "fixture\0secret"),
+            ):
+                with self.subTest(args=args):
+                    status, stdout, stderr = run_cli(*args)
+                    self.assertEqual((status, stdout), (2, ""))
+                    self.assertIn("without NUL", stderr)
+                    self.assertNotIn("\0", stderr)
+                    self.assertNotIn("fixture", stderr)
+            load_json.assert_not_called()
+            load_snapshot.assert_not_called()
+
+    def test_legacy_comparison_aliases_remain_snapshot_comparisons(self):
+        snapshot = {
+            "schema": "apiweave-response-v1",
+            "apiweave_version": "0.7.0",
+            "operation": "postman-echo",
+            "metadata": {
+                "source": "HTTP",
+                "method": "GET",
+                "status": 200,
+                "reason": "OK",
+                "media_type": "application/json",
+                "duration_ms": 1.0,
+                "decoded_bytes": 100,
+            },
+            "response": {"a": 1},
+        }
+        self.write(self.before, snapshot)
+        self.write(self.after, {**snapshot, "response": {"a": 2, "b": [1]}})
+        expected = run_cli("--compare-responses", str(self.before), str(self.after))
+        self.assertEqual(expected[0], 0)
+        for flag in (
+            "--c",
+            "--co",
+            "--com",
+            "--comp",
+            "--compa",
+            "--compar",
+            "--compare",
+            "--compare-",
+        ):
+            self.assertEqual(run_cli(flag, str(self.before), str(self.after)), expected)
+        for args in (
+            ("--c", str(self.before), str(self.after), "--json-path", ""),
+            ("--compare-", str(self.before), str(self.after), "--depth", "1"),
+            (
+                "--compare-responses",
+                str(self.before),
+                str(self.after),
+                "--c",
+                str(self.before),
+                str(self.after),
+            ),
+            (
+                "--compare-json",
+                str(self.before),
+                str(self.after),
+                "--compa",
+                str(self.before),
+                str(self.after),
+            ),
+        ):
+            status, stdout, _ = run_cli(*args)
+            self.assertEqual((status, stdout), (2, ""))
+
+    def test_bundled_examples_match_documentation(self):
+        document = str(self.examples / "document.json")
+        document_after = str(self.examples / "document-after.json")
+        status, stdout, stderr = run_cli("--compare-json", document, document_after)
+        self.assertEqual(status, 0)
+        self.assertNotIn("[ERROR]", stderr)
+        self.assertEqual(
+            stdout,
+            "OFFLINE JSON COMPARISON\n"
+            'Selected path: ""\n'
+            "JSON changes:\n"
+            'Changed "/data/0/details/pages" (number)\n'
+            'Removed "/data/1/available" (boolean)\n'
+            'Added "/data/1/details/translator" (string)\n'
+            'Added "/meta/license" (string)\n'
+            'Changed "/meta/total" (number)\n'
+            'Added "/notes" (null)\n',
+        )
+        status, stdout, _ = run_cli(
+            "--compare-json", document, document_after, "--json-path", "/data"
+        )
+        self.assertEqual(
+            stdout,
+            'OFFLINE JSON COMPARISON\nSelected path: "/data"\nJSON changes:\n'
+            'Changed "/data/0/details/pages" (number)\n'
+            'Removed "/data/1/available" (boolean)\n'
+            'Added "/data/1/details/translator" (string)\n',
+        )
+        status, stdout, _ = run_cli("--compare-json", document, document)
+        self.assertEqual(
+            stdout,
+            'OFFLINE JSON COMPARISON\nSelected path: ""\n'
+            "JSON changes:\nNo differences.\n",
+        )
+
+    def test_help_documents_navigation_and_hides_aliases(self):
+        status, stdout, stderr = run_cli("--help")
+        self.assertEqual((status, stderr), (0, ""))
+        for text in (
+            "--compare-json BEFORE AFTER",
+            "requires --read-json, --read-response, or --compare-json",
+            "requires --read-json or --read-response",
+        ):
+            # Help wrapping can split a phrase across lines; compare on one line.
+            self.assertIn(text, " ".join(stdout.split()))
+        for flag in (
+            "--c ",
+            "--co ",
+            "--com ",
+            "--comp ",
+            "--compa ",
+            "--compar ",
+            "--compare ",
+            "--compare- ",
+        ):
+            self.assertNotIn(flag, stdout)
 
 
 class OpenApiFilterTests(unittest.TestCase):

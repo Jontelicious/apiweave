@@ -266,6 +266,28 @@ def changes(before, after, path=()):
         yield f"Changed {pointer(path)} ({old_kind})"
 
 
+def json_comparison_report(before, after, path=()):
+    """Resolve both selections before rendering a byte-limited comparison report."""
+    selected_before = resolve_pointer(before, path)
+    selected_after = resolve_pointer(after, path)
+    differences = changes(selected_before, selected_after, path)
+    first = next(differences, "No differences.")
+    return bounded_join(
+        chain(
+            (
+                "OFFLINE JSON COMPARISON",
+                f"Selected path: {pointer(path)}",
+                "JSON changes:",
+                first,
+            ),
+            differences,
+        ),
+        "\n",
+        limit=MAX_REPORT_BYTES - 1,
+        notice=TRUNCATION_NOTICE,
+    )
+
+
 def snapshot_metadata(snapshot):
     return {
         "operation": snapshot["operation"],

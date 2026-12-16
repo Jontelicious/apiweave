@@ -1,4 +1,4 @@
-# APIWeave v1.7.0
+# APIWeave v1.8.0
 
 **API & Web Data Inspection Toolkit**
 
@@ -18,7 +18,8 @@ evolution family.
 - Offline inspection and comparison of `apiweave-response-v1` response
   snapshots, including snapshots from earlier APIWeave versions.
 - Offline JSON structure inspection with JSON Pointer navigation and bounded
-  display depth, also available for saved responses.
+  display depth, also available for saved responses, plus offline comparison
+  of two local JSON documents with optional subtree selection.
 - Offline HTML inspection and structured extraction with JSON and CSV export.
 - Offline website metadata inspection for `robots.txt`, `security.txt`,
   `llms.txt`, XML sitemaps and sitemap indexes, and HTTP response header captures.
@@ -73,12 +74,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.7.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.8.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.7.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.8.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -149,8 +150,12 @@ python apiweave.py --help
   `--request` only.
 - `--read-response FILE`: inspect a saved response snapshot offline.
 - `--compare-responses BEFORE AFTER`: compare two saved response snapshots offline.
+- `--compare-json BEFORE AFTER`: compare two local JSON documents offline.
+  Add `--json-path POINTER` to compare one selected subtree instead of the
+  whole document.
 - `--read-json FILE`: inspect one local JSON object, array or scalar offline.
-- `--json-path POINTER`: select a value with `--read-json` or `--read-response`.
+- `--json-path POINTER`: select a value with `--read-json`, `--read-response`,
+  or `--compare-json`.
   An explicitly supplied empty pointer (`--json-path ''`) selects the root.
 - `--depth N`: limit structural display nesting to `0–10`, default `2`.
   Requires `--read-json` or `--read-response`. The selected root is depth `0`.
@@ -172,13 +177,14 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.7.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.8.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
 The no-argument PokéAPI workflow can send network requests. Explicit modes
 (`--request`, `--openapi`, `--html`,
-`--metadata`, `--read-json`, `--read-response`, and `--compare-responses`) are mutually
+`--metadata`, `--read-json`, `--read-response`, `--compare-responses`, and
+`--compare-json`) are mutually
 exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
 
 `--openapi-method` and `--openapi-path` require `--openapi` and are rejected in
@@ -221,6 +227,8 @@ Use `apiweave` instead of `python apiweave.py` after installation.
 | Navigate JSON | `python apiweave.py --read-json examples/document.json --json-path /data/0 --depth 1` | None |
 | Saved response | `python apiweave.py --read-response examples/response-before.json` | None |
 | Compare responses | `python apiweave.py --compare-responses examples/response-before.json examples/response-after.json` | None |
+| Compare JSON | `python apiweave.py --compare-json examples/document.json examples/document-after.json` | None |
+| Compare JSON subtree | `python apiweave.py --compare-json examples/document.json examples/document-after.json --json-path /data` | None |
 | API documentation | `python apiweave.py --openapi examples/openapi.json` | None |
 | HTML tables | `python apiweave.py --html examples/page.html --tables` | None |
 | Website metadata | `python apiweave.py --metadata robots examples/robots.txt` | None |
@@ -244,6 +252,8 @@ python apiweave.py --openapi examples/openapi.json --openapi-method GET --openap
 python apiweave.py --openapi examples/openapi.json --openapi-path /legacy
 python apiweave.py --read-response examples/response-before.json
 python apiweave.py --compare-responses examples/response-before.json examples/response-after.json
+python apiweave.py --compare-json examples/document.json examples/document-after.json
+python apiweave.py --compare-json examples/document.json examples/document-after.json --json-path /data
 python apiweave.py --html examples/page.html
 ```
 
@@ -266,7 +276,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.7.0                                    | o
+  o | APIWeave v1.8.0                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                        ASCII            | o
@@ -481,7 +491,81 @@ python apiweave.py --read-response examples/response-before.json --json-path /it
 python apiweave.py --read-response examples/response-before.json --json-path '' --depth 0
 ```
 
-Comparison behavior is unchanged; comparison does not accept navigation or depth.
+Snapshot comparison is unchanged: it always compares whole stored responses
+and does not accept navigation or depth. To compare selected subtrees of
+plain JSON documents, use `--compare-json` described next.
+
+## Offline JSON comparison
+
+```bash
+python apiweave.py --compare-json examples/document.json examples/document-after.json
+python apiweave.py --compare-json examples/document.json examples/document-after.json --json-path /data
+python apiweave.py --compare-json examples/document.json examples/document.json
+```
+
+`--compare-json` compares any two local JSON documents: objects, arrays,
+strings, numbers, booleans, or null. Both files are validated completely
+before the comparison starts. The report lists every difference with its
+quoted JSON Pointer path, always relative to the document root:
+
+```text
+OFFLINE JSON COMPARISON
+Selected path: ""
+JSON changes:
+Changed "/data/0/details/pages" (number)
+Removed "/data/1/available" (boolean)
+Added "/data/1/details/translator" (string)
+Added "/meta/license" (string)
+Changed "/meta/total" (number)
+Added "/notes" (null)
+```
+
+Object key order is ignored, but arrays are compared by index, so inserting
+or moving an item can produce several differences. An added or removed
+subtree appears once, at its root. Differences are listed in deterministic
+order: object keys are sorted, and array entries keep their index order.
+Changed scalars are shown as paths and types only, never as values.
+Booleans are distinct from numbers, while `1` and `1.0` compare equal.
+Standard Python floating-point parsing applies, so rounding or underflow can
+hide numeric differences. Identical selections report `No differences.`
+
+With `--json-path POINTER`, both documents are first navigated to the
+selected value, and the pointer must resolve in both files. The empty
+pointer `''` selects the root explicitly. Displayed paths keep the full
+prefix from the document root, even inside a selected subtree:
+
+```text
+OFFLINE JSON COMPARISON
+Selected path: "/data"
+JSON changes:
+Changed "/data/0/details/pages" (number)
+Removed "/data/1/available" (boolean)
+Added "/data/1/details/translator" (string)
+```
+
+Pointer syntax, escaping rules, and the mutual exclusivity of modes follow
+the JSON Pointer rules described in the next section. `--depth` is not
+accepted with either comparison mode.
+
+Each document must be a regular local UTF-8 JSON file of at most 512 KiB,
+nested at most 512 levels. Duplicate object keys, non-finite numbers,
+malformed JSON, and invalid UTF-8 are rejected in both files, including
+outside a selected subtree. Reports are limited to 256 KiB and explicitly
+mark incomplete output. Neither input file is modified, and no cache,
+export, or network request is made. A completed comparison exits `0`, even
+when differences exist or the report is truncated. Unreadable or invalid
+documents and pointers that do not resolve in both files exit `1` without
+partial output; invalid option combinations exit `2` before input is read.
+One parsing exception: `--compare-json` and `--compare-responses` expect
+exactly two filenames, so the argument parser can consume option-looking
+tokens such as `--limit` as filenames when they directly follow the option.
+The resulting exit status depends on the parsed invocation and the input
+files. Supply both filenames before additional options, and use explicit
+relative paths such as `./--limit` for filenames that start with a dash.
+
+Field names and displayed pointers can contain sensitive information.
+Reports escape untrusted text and never deliberately print scalar values,
+but sharing reports still deserves fictional or sanitized inputs.
 
 ## Offline JSON inspection and navigation
 
@@ -552,8 +636,9 @@ explicit incomplete-report notice. Depth omission and byte-limit truncation
 have different markers. No input is changed; no cache, export or network
 request is made. These bounds are not comprehensive CPU or memory guarantees.
 
-Each option may appear once. `--json-path` and `--depth` require `--read-json`
-or `--read-response`; other modes and request, PokéAPI or export options cannot
+Each option may appear once. `--json-path` requires `--read-json`,
+`--read-response`, or `--compare-json`; `--depth` requires `--read-json` or
+`--read-response`; other modes and request, PokéAPI or export options cannot
 be combined with them. Invalid combinations, malformed pointer syntax and
 invalid depth exit `2` before input is read. Invalid documents or unresolved
 pointers exit `1` without partial stdout. Successful inspections, including
@@ -561,7 +646,10 @@ depth-limited or byte-truncated reports, exit `0`.
 
 The POST option `--json` is unchanged. Its existing `--j`, `--js` and `--jso`
 abbreviations remain POST options. Existing `--rea`, `--read` and `--read-`
-abbreviations still mean `--read-response`, not `--read-json`.
+abbreviations still mean `--read-response`, not `--read-json`. The short
+`--c`, `--co`, `--com`, `--comp`, `--compa`, `--compar`, `--compare` and
+`--compare-` abbreviations still mean `--compare-responses`, not the newer
+`--compare-json`.
 
 Scalar response contents are not deliberately rendered. **Field names,
 displayed pointers and snapshot metadata can still contain sensitive data.**
@@ -896,7 +984,8 @@ APIWeave is a single-command terminal application with five flat modules.
 - `openapi_reader.py` — offline OpenAPI 3.x reader with bounded parsing,
   filtering, and terminal-safe report rendering.
 - `response_snapshot.py` — strict local JSON and snapshot validation, JSON
-  Pointer navigation, bounded structural reading, and response comparison.
+  Pointer navigation, bounded structural reading, and offline comparison of
+  snapshots and plain JSON documents.
 - `html_reader.py` — offline HTML inspection, extraction, and bounded reports.
 - `metadata_reader.py` — offline website metadata readers and bounded reports.
 
@@ -934,6 +1023,12 @@ at runtime. Use an isolated environment for installation.
 
 ## Python compatibility
 
+- AgentVM: v1.8.0 developer verification on Fedora 44 with CPython 3.14.10 and
+  Expat 2.9.0: 143 passing regression tests, no skips; Ruff lint and format
+  checks passed, and direct-script offline comparison was verified.
+  Installed-command and Linux Mint v1.8.0 verification are deferred to the
+  release checkpoint; earlier Mint evidence and AW140-L01 below remain
+  applicable.
 - AgentVM: v1.7.0 source verified on Fedora 44 with CPython 3.14.10 and
   Expat 2.9.0: 127 passing regression tests, no skips; Ruff lint and format
   checks passed. Direct-script offline inspection was verified. Installed-command

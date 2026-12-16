@@ -37,6 +37,7 @@ from response_snapshot import (
     MAX_SNAPSHOT_BYTES,
     SNAPSHOT_SCHEMA,
     SnapshotError,
+    json_comparison_report,
     json_report,
     load_json,
     load_snapshot,
@@ -85,7 +86,7 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 BANNER = f"""\
     .----------------------------------------------------.
   o | APIWeave v{VERSION:<40} | o
@@ -626,6 +627,26 @@ def run_snapshot_analysis(paths, *, json_path=None, depth=None):
     return 0
 
 
+def run_json_comparison(paths, *, json_path=None):
+    """Compare two local JSON documents without entering a network workflow."""
+    values = []
+    for label, path in zip(("BEFORE", "AFTER"), paths):
+        try:
+            values.append(load_json(path))
+        except SnapshotError as error:
+            report("[ERROR]", f"{label}: {error}", RED)
+            return 1
+    try:
+        overview = json_comparison_report(
+            *values, path=() if json_path is None else json_path
+        )
+    except SnapshotError as error:
+        report("[ERROR]", f"FILE: {error}", RED)
+        return 1
+    print(overview)
+    return 0
+
+
 def request_tls_context():
     ca_bundle = (
         os.environ.get("REQUESTS_CA_BUNDLE")
@@ -1012,13 +1033,39 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Compare two saved response snapshots without network access",
     )
+    # --compare-json must not steal the existing --compare-responses abbreviations.
+    modes.add_argument(
+        "--c",
+        "--co",
+        "--com",
+        "--comp",
+        "--compa",
+        "--compar",
+        "--compare",
+        "--compare-",
+        dest="compare_responses",
+        action="append",
+        nargs=2,
+        type=file_path,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    modes.add_argument(
+        "--compare-json",
+        action="append",
+        nargs=2,
+        type=file_path,
+        metavar=("BEFORE", "AFTER"),
+        default=argparse.SUPPRESS,
+        help="Compare two local JSON documents without network access",
+    )
     json_group = parser.add_argument_group("Offline JSON navigation")
     json_group.add_argument(
         "--json-path",
         action="append",
         metavar="POINTER",
         default=argparse.SUPPRESS,
-        help="Select a JSON Pointer, including '' for root (requires --read-json or --read-response)",
+        help="Select a JSON Pointer, including '' for root (requires --read-json, --read-response, or --compare-json)",
     )
     json_group.add_argument(
         "--depth",
@@ -1243,6 +1290,7 @@ def main(argv=None):
     read_json = args.get("read_json", ())
     read_response = args.get("read_response", ())
     compare_responses = args.get("compare_responses", ())
+    compare_json = args.get("compare_json", ())
     if read_json:
         if len(read_json) != 1:
             parser.usage_error("--read-json may be specified only once")
@@ -1251,9 +1299,12 @@ def main(argv=None):
         if "\0" in str(read_json[0]):
             parser.usage_error("expected a file path without NUL")
     json_paths, depths = args.get("json_path", ()), args.get("depth", ())
-    if (json_paths or depths) and not (read_json or read_response):
+    # Pointer selection and display depth have different eligibility contracts.
+    if depths and not (read_json or read_response):
+        parser.usage_error("--depth requires --read-json or --read-response")
+    if json_paths and not (read_json or read_response or compare_json):
         parser.usage_error(
-            "--json-path and --depth require --read-json or --read-response"
+            "--json-path requires --read-json, --read-response, or --compare-json"
         )
     if len(json_paths) > 1 or len(depths) > 1:
         parser.usage_error("Specify each JSON navigation option only once")
@@ -1269,7 +1320,15 @@ def main(argv=None):
             parser.usage_error("--depth must be between 0 and 10")
     if len(read_response) > 1 or len(compare_responses) > 1:
         parser.usage_error("Specify the snapshot analysis option only once")
-    if (read_response or compare_responses) and {
+    if compare_json:
+        if len(compare_json) != 1:
+            parser.usage_error("--compare-json may be specified only once")
+        if args.keys() - {"compare_json", "json_path"}:
+            parser.usage_error("--compare-json accepts only --json-path")
+        for comparison_path in compare_json[0]:
+            if "\0" in str(comparison_path):
+                parser.usage_error("expected a file path without NUL")
+    if (read_response or compare_responses or compare_json) and {
         "param",
         "json",
         "save_response",
@@ -1279,7 +1338,8 @@ def main(argv=None):
         "inspect",
     } & args.keys():
         parser.usage_error(
-            "Snapshot analysis cannot be combined with request or PokéAPI options"
+            "Comparison and inspection modes cannot be combined with "
+            "request or PokéAPI options"
         )
     snapshots = args.get("save_response", ())
     if len(snapshots) > 1:
@@ -1342,6 +1402,8 @@ def main(argv=None):
             () if json_path is None else json_path,
             2 if depth is None else depth,
         )
+    if compare_json:
+        return run_json_comparison(compare_json[0], json_path=json_path)
     if read_response or compare_responses:
         paths = read_response or compare_responses[0]
         return run_snapshot_analysis(paths, json_path=json_path, depth=depth)
