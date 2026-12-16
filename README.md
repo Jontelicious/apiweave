@@ -33,9 +33,15 @@ Programming for Penetration Testers. It demonstrates automated sequential API
 requests, query parameters, JSON parsing, the reuse of response data, and
 structured functions with `try`/`except` error handling.
 
-The coursework demo uses [PokéAPI](https://pokeapi.co/v2). The replacement
-school API address is pending. The school workflow will use that API's Swagger
-documentation. APIWeave does not yet retrieve the assignment's flag.
+The coursework demo uses [PokéAPI](https://pokeapi.co/v2). On 14 December 2026
+the instructor clarified that a functioning alternative API demonstration is
+sufficient when the code fulfils its documented purpose. The three-stage
+PokéAPI workflow demonstrates the assignment's requirements: sequential
+requests (subsequent requests use URLs obtained from preceding responses),
+query parameters (`limit` and `offset`), JSON parsing, reuse of response data
+across stages, and structured functions with `try`/`except` error handling
+(see [How the requests depend on each other](#how-the-requests-depend-on-each-other)).
+APIWeave does not retrieve the original school API flag.
 
 ## Setup on Linux
 
@@ -1024,11 +1030,17 @@ at runtime. Use an isolated environment for installation.
 ## Python compatibility
 
 - AgentVM: v1.8.0 developer verification on Fedora 44 with CPython 3.14.10 and
-  Expat 2.9.0: 143 passing regression tests, no skips; Ruff lint and format
-  checks passed, and direct-script offline comparison was verified.
-  Installed-command and Linux Mint v1.8.0 verification are deferred to the
-  release checkpoint; earlier Mint evidence and AW140-L01 below remain
-  applicable.
+  Expat 2.9.0: 143 passing regression tests, zero failures or errors, no skips;
+  Ruff lint and format checks passed, and direct-script offline comparison was
+  verified. The isolated wheel build, temporary installation, and
+  installed-command verification completed.
+- Linux Mint: v1.8.0 verified on CPython 3.12.3 with Expat 2.6.1, executing
+  143 tests: 140 passed, three expected sitemap-related skips, and zero
+  failures or errors (`AW180_MINT_RELEASE=PASS`). Verified wheel transfer,
+  pipx installation, and installed-module identity verification completed.
+  AW140-L01 remains applicable: sitemap inspection requires Expat 2.7.2 or
+  newer. Evidence: `APIWeave-v180-Mint-WhSzuC.log`, SHA-256
+  `6fc28d74c583ac670180ed608be037d27e880fc6ee824ee06db8aa9b8f2bd5a4`.
 - AgentVM: v1.7.0 source verified on Fedora 44 with CPython 3.14.10 and
   Expat 2.9.0: 127 passing regression tests, no skips; Ruff lint and format
   checks passed. Direct-script offline inspection was verified. Installed-command
