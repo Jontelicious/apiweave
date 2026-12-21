@@ -86,23 +86,52 @@ MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
 
-VERSION = "1.8.0"
-BANNER = f"""\
-    .----------------------------------------------------.
-  o | APIWeave v{VERSION:<40} | o
-  o | {"API & Web Data Inspection Toolkit":<50} | o
-  o |----------------------------------------------------| o
-  o | ADDR   HEX                        ASCII            | o
-  o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
-  o | 0008   47 45 54 3e 4a 53 4f 4e     GET>JSON        | o
-  o | 0010   55 52 4c 3e 4e 45 58 54     URL>NEXT        | o
-    '---v----v----v----v----v----v----v----v----v----v---'"""
-
+VERSION = "1.8.1"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
+MAUVE = "cba6f7"
 GREEN = "a6e3a1"
 YELLOW = "f9e2af"
 RED = "f38ba8"
+SUBTEXT = "bac2de"
+
+
+def _banner_segments():
+    """Yield (text, colour) banner segments whose plain text equals BANNER."""
+    yield "    ." + "-" * 52 + ".\n", LAVENDER
+    yield "  o | ", LAVENDER
+    yield f"APIWeave v{VERSION:<40} ", LAVENDER
+    yield "| o\n", LAVENDER
+    yield "  o | ", LAVENDER
+    yield "API & Web Data Inspection Toolkit".ljust(50) + " ", SUBTEXT
+    yield "| o\n", LAVENDER
+    yield "  o |" + "-" * 52 + "| o\n", LAVENDER
+    yield "  o | ", LAVENDER
+    yield "ADDR".ljust(7), BLUE
+    yield "HEX".ljust(28), MAUVE
+    yield "ASCII".ljust(16), GREEN
+    yield "| o\n", LAVENDER
+    for address, hexdump, text in (
+        ("0000", "41 50 49 57 65 61 76 65", "APIWeave"),
+        ("0008", "47 45 54 3e 4a 53 4f 4e", "GET>JSON"),
+        ("0010", "55 52 4c 3e 4e 45 58 54", "URL>NEXT"),
+    ):
+        yield "  o | ", LAVENDER
+        yield address.ljust(7), BLUE
+        yield hexdump.ljust(28), MAUVE
+        yield text.ljust(16), GREEN
+        yield "| o\n", LAVENDER
+    yield "    '" + "---v" + "----v" * 9 + "---" + "'", LAVENDER
+
+
+BANNER = "".join(text for text, _colour in _banner_segments())
+
+
+def render_banner(stream):
+    """Render the banner for stream, applying the semantic colour scheme."""
+    return "".join(
+        colour_text(text, colour, stream) for text, colour in _banner_segments()
+    )
 
 
 class ResponseError(ValueError):
@@ -159,7 +188,7 @@ def colour_text(text, colour, stream):
 
 class BannerParser(argparse.ArgumentParser):
     def format_help(self):
-        banner = colour_text(BANNER, LAVENDER, sys.stdout)
+        banner = render_banner(sys.stdout)
         return f"{banner}\n\n{super().format_help()}"
 
     def parse_args(self, args=None, namespace=None):
@@ -1382,7 +1411,7 @@ def main(argv=None):
             query, param_names = encode_echo_params(args["param"])
         except ValueError as error:
             parser.usage_error(str(error))
-    print(colour_text(BANNER, LAVENDER, sys.stderr), end="\n\n", file=sys.stderr)
+    print(render_banner(sys.stderr), end="\n\n", file=sys.stderr)
     if metadata:
         return run_metadata(kind, metadata_path)
     if html:

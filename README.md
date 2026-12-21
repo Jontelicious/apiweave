@@ -1,4 +1,4 @@
-# APIWeave v1.8.0
+# APIWeave v1.8.1
 
 **API & Web Data Inspection Toolkit**
 
@@ -80,12 +80,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.8.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.8.1-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.8.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.8.1-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -183,7 +183,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.8.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.8.1` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -209,7 +209,10 @@ never echoed in error messages. Invalid or repeated filter arguments, and a
 repeated `--openapi`, exit `2`
 before the document is read.
 
-The program uses a Lavender accent on true-colour terminals. Set `NO_COLOR=1` to
+The program uses a Balanced Catppuccin Mocha palette on true-colour terminals:
+Lavender for the banner frame, title, connectors, and pins, Blue for the ADDR
+heading and values, Mauve for the HEX heading and values, Green for the ASCII
+heading and values, and Subtext 1 for the banner subtitle. Set `NO_COLOR=1` to
 disable colour manually. Redirected streams are plain text. The banner and
 progress go to stderr during a run; the result goes to stdout. Exit status is `0`
 for success or help, `1` for request, workflow, export, or document errors, and
@@ -282,10 +285,10 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.8.0                                    | o
+  o | APIWeave v1.8.1                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
-  o | ADDR   HEX                        ASCII            | o
+  o | ADDR   HEX                         ASCII           | o
   o | 0000   41 50 49 57 65 61 76 65     APIWeave        | o
   o | 0008   47 45 54 3e 4a 53 4f 4e     GET>JSON        | o
   o | 0010   55 52 4c 3e 4e 45 58 54     URL>NEXT        | o
@@ -1029,6 +1032,11 @@ at runtime. Use an isolated environment for installation.
 
 ## Python compatibility
 
+- AgentVM: v1.8.1 presentation-only patch candidate on Fedora 44 with CPython
+  3.14.11: corrected internal banner alignment and the Balanced Catppuccin
+  Mocha semantic colour scheme; focused and full regression suites pass with
+  zero failures or errors, and Ruff lint and format checks passed. No API
+  behaviour changed. Platform release verification is pending.
 - AgentVM: v1.8.0 developer verification on Fedora 44 with CPython 3.14.10 and
   Expat 2.9.0: 143 passing regression tests, zero failures or errors, no skips;
   Ruff lint and format checks passed, and direct-script offline comparison was

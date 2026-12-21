@@ -2,6 +2,7 @@ import csv
 import itertools
 import json
 import os
+import re
 import ssl
 import subprocess
 import sys
@@ -216,8 +217,13 @@ class RequestModeTests(unittest.TestCase):
         lines = apiweave.BANNER.splitlines()
         left, right = lines[0].index("."), lines[0].rindex(".")
         self.assertEqual(len(lines), 9)
+        self.assertEqual((left, right), (4, 57))
         for line in lines[1:-1]:
             self.assertEqual((line[left], line[right]), ("|", "|"))
+            self.assertEqual(
+                (line[0:2], line[2], line[3], line[58], line[59]),
+                ("  ", "o", " ", " ", "o"),
+            )
         self.assertEqual((lines[-1][left], lines[-1][right]), ("'", "'"))
         pins = [i for i, ch in enumerate(lines[-1]) if ch == "v"]
         spacing = {b - a for a, b in itertools.pairwise(pins)}
@@ -825,6 +831,148 @@ class RequestModeTests(unittest.TestCase):
             self.assertNotIn(char, plain[1] + plain[2])
 
 
+class BannerPresentationTests(unittest.TestCase):
+    """Verify banner geometry, semantic colours and rendering contracts."""
+
+    def setUp(self):
+        for target in (
+            "apiweave.HTTPSConnection",
+            "apiweave.request_tls_context",
+            "apiweave.requests.Session",
+            "socket.socket",
+            "socket.getaddrinfo",
+        ):
+            patcher = patch(target, side_effect=AssertionError("Unexpected network"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def strip_ansi(text):
+        return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+    @staticmethod
+    def render(stream=Terminal):
+        with patch.dict(os.environ, {"COLORTERM": "truecolor"}, clear=True):
+            return apiweave.render_banner(stream())
+
+    def test_banner_column_alignment_is_exact(self):
+        lines = apiweave.BANNER.splitlines()
+        self.assertEqual([len(line) for line in lines], [58] + [60] * 7 + [58])
+        heading = lines[4]
+        self.assertEqual(
+            (heading.find("ADDR"), heading.find("HEX"), heading.find("ASCII")),
+            (6, 13, 41),
+        )
+        for line in lines[5:8]:
+            self.assertRegex(line[6:10], r"[0-9]{4}")
+            self.assertEqual(line[10:13], "   ")
+            self.assertRegex(line[13:36], r"(?:[0-9A-Fa-f]{2} ){7}[0-9A-Fa-f]{2}")
+            self.assertEqual(line[36:41], "     ")
+            self.assertTrue(line[41].isalpha())
+            self.assertEqual(line[49:57], "        ")
+
+    def test_semantic_colour_associations_are_exact(self):
+        fields = (
+            (apiweave.BLUE, 7, ("ADDR", "0000", "0008", "0010")),
+            (
+                apiweave.MAUVE,
+                28,
+                (
+                    "HEX",
+                    "41 50 49 57 65 61 76 65",
+                    "47 45 54 3e 4a 53 4f 4e",
+                    "55 52 4c 3e 4e 45 58 54",
+                ),
+            ),
+            (apiweave.GREEN, 16, ("ASCII", "APIWeave", "GET>JSON", "URL>NEXT")),
+        )
+        segments = list(apiweave._banner_segments())
+        for colour, width, words in fields:
+            for word in words:
+                matches = [c for text, c in segments if text == word.ljust(width)]
+                self.assertEqual(matches, [colour])
+        subtitle = "API & Web Data Inspection Toolkit".ljust(50) + " "
+        self.assertEqual(
+            [c for text, c in segments if text == subtitle], [apiweave.SUBTEXT]
+        )
+        self.assertEqual(
+            {c for text, c in segments if text.startswith("  o |")},
+            {apiweave.LAVENDER},
+        )
+        coloured = self.render()
+        for word, colour in (
+            ("ADDR", apiweave.BLUE),
+            ("0000", apiweave.BLUE),
+            ("HEX", apiweave.MAUVE),
+            ("41 50", apiweave.MAUVE),
+            ("ASCII", apiweave.GREEN),
+            ("APIWeave", apiweave.GREEN),
+        ):
+            red, green, blue = bytes.fromhex(colour)
+            self.assertIn(f"\x1b[38;2;{red};{green};{blue}m{word}", coloured)
+
+    def test_coloured_banner_stripped_equals_plain_banner(self):
+        coloured = self.render()
+        self.assertIn("\x1b[38;2;", coloured)
+        self.assertNotEqual(coloured, apiweave.BANNER)
+        self.assertEqual(self.strip_ansi(coloured), apiweave.BANNER)
+
+    def test_plain_text_fallback_conditions_render_verbatim(self):
+        for environment in (
+            {"NO_COLOR": "1", "COLORTERM": "truecolor"},
+            {"TERM": "dumb", "COLORTERM": "truecolor"},
+            {"TERM": "xterm-256color"},
+        ):
+            with patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(apiweave.render_banner(Terminal()), apiweave.BANNER)
+        with patch.dict(os.environ, {"COLORTERM": "truecolor"}, clear=True):
+            self.assertEqual(apiweave.render_banner(StringIO()), apiweave.BANNER)
+
+    def test_render_banner_colour_depends_on_stream(self):
+        with patch.dict(os.environ, {"COLORTERM": "truecolor"}, clear=True):
+            tty = apiweave.render_banner(Terminal())
+            redirected = apiweave.render_banner(StringIO())
+        self.assertIn("\x1b[38;2;", tty)
+        self.assertNotEqual(tty, apiweave.BANNER)
+        self.assertEqual(redirected, apiweave.BANNER)
+
+    def test_help_banner_goes_to_stdout_and_run_banner_to_stderr(self):
+        with patch.dict(os.environ, {"COLORTERM": "truecolor"}, clear=True):
+            status, stdout, stderr = run_cli("--help", stream=Terminal)
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertTrue(stdout.startswith("\x1b[38;2;180;190;254m"))
+        self.assertEqual(
+            self.strip_ansi(stdout)[: len(apiweave.BANNER) + 2],
+            apiweave.BANNER + "\n\n",
+        )
+        example = Path(__file__).resolve().parents[1] / "examples" / "document.json"
+        with patch.dict(os.environ, {"COLORTERM": "truecolor"}, clear=True):
+            status, stdout, stderr = run_cli(
+                "--read-json", str(example), stream=Terminal
+            )
+        self.assertEqual(status, 0)
+        self.assertNotIn("\x1b", stdout)
+        self.assertIn("\x1b[38;2;", stderr)
+        self.assertEqual(self.strip_ansi(stderr), apiweave.BANNER + "\n\n")
+
+    def test_banner_version_is_dynamic_and_matches_release(self):
+        with patch.object(apiweave, "VERSION", "9.9.9"):
+            rebuilt = "".join(text for text, _colour in apiweave._banner_segments())
+        self.assertIn("APIWeave v9.9.9", rebuilt)
+        self.assertEqual(apiweave.VERSION, "1.8.1")
+        self.assertIn("APIWeave v1.8.1", apiweave.BANNER)
+        self.assertNotIn("1.8.0", apiweave.BANNER)
+        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.8.1\n", ""))
+
+    def test_readme_banner_example_matches_banner(self):
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
+            encoding="utf-8"
+        )
+        blocks = re.findall(r"```text\n(.*?)```", readme, re.DOTALL)
+        example = next(block for block in blocks if "APIWeave v" in block)
+        self.assertEqual("\n".join(example.splitlines()[:9]), apiweave.BANNER)
+
+
 class JsonInspectionTests(unittest.TestCase):
     """Exercise JSON contracts with synthetic files and fail-on-network guards."""
 
@@ -1292,7 +1440,7 @@ class JsonInspectionTests(unittest.TestCase):
             XDG_CACHE_HOME=str(self.directory / "cache"),
         )
         for args, expected, message in (
-            (("--version",), 0, "APIWeave 1.8.0"),
+            (("--version",), 0, "APIWeave 1.8.1"),
             (("--help",), 0, "--read-json FILE"),
             (
                 ("--read-json=./" + self.path.name, "--json-path", "/data/0"),
