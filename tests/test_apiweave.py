@@ -3553,7 +3553,9 @@ class ExistingModeTests(unittest.TestCase):
                     self.assertIn(f"{size} B decoded", stderr)
                 self.assertEqual(send.call_count, 3)
                 for call in send.call_args_list:
-                    self.assertEqual(call.args[0].headers["Accept-Encoding"], "identity")
+                    self.assertEqual(
+                        call.args[0].headers["Accept-Encoding"], "identity"
+                    )
                 cache_files = list((Path(directory) / "apiweave").glob("*.json"))
                 self.assertEqual(len(cache_files), 3)
 
