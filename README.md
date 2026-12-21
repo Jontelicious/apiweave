@@ -1,16 +1,22 @@
-# APIWeave v1.8.1
+# APIWeave v1.9.0
 
 **API & Web Data Inspection Toolkit**
 
-APIWeave is a lightweight Python terminal tool for inspecting API documentation,
-API responses, local HTML, and website metadata. It sends individual public
-demo requests and demonstrates a live request chain by displaying a Pokémon's
-evolution family.
+APIWeave is a terminal tool for sending and inspecting individual requests to
+authorized HTTP and HTTPS endpoints with `--url`. It also inspects local API
+documentation, JSON, HTML, and website metadata, and demonstrates a live API
+request chain with PokéAPI.
+
+Development and release-candidate verification are complete for v1.9.0. GitHub
+publication and permanent Fedora installation are pending.
 
 ![APIWeave v1.8.1 terminal banner](docs/banner.png)
 
 ## Features
 
+- General-purpose HTTP and HTTPS requests with `--url`: custom headers,
+  environment-sourced credentials over HTTPS, JSON bodies, and bounded response
+  inspection.
 - PokéAPI evolution-chain workflow with response caching, metadata inspection,
   and optional JSON export.
 - Fixed public demo requests (JSONPlaceholder, Postman Echo) with automatic
@@ -30,10 +36,10 @@ evolution family.
 
 ## Assignment and status
 
-APIWeave is for Laboration 1, **Bygg ett verktyg som löser ett flerstegs-API**, in
-Programming for Penetration Testers. It demonstrates automated sequential API
-requests, query parameters, JSON parsing, the reuse of response data, and
-structured functions with `try`/`except` error handling.
+APIWeave began as Laboration 1, **Bygg ett verktyg som löser ett flerstegs-API**,
+in Programming for Penetration Testers. The coursework was submitted on
+21 December 2026 as v1.8.1. Development from v1.9.0 is independent of that
+submission.
 
 The coursework demo uses [PokéAPI](https://pokeapi.co/v2). On 14 December 2026
 the instructor clarified that a functioning alternative API demonstration is
@@ -82,12 +88,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.8.1-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.9.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.8.1-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.9.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -118,8 +124,21 @@ XDG_CACHE_HOME is absolute, or `~/.cache/apiweave` otherwise.
 ## Usage
 
 The examples below use direct script invocation from the checkout. After
-installation, replace `python apiweave.py` with `apiweave`. With no arguments,
-either invocation runs the network-active PokéAPI workflow.
+installation, replace `python apiweave.py` with `apiweave`.
+
+To try the general-purpose HTTP client, use a local API already listening on the
+example port, or substitute an endpoint you are authorized to contact:
+
+```bash
+python apiweave.py --url 'http://127.0.0.1:8080/items' --param page=1
+python apiweave.py --url 'http://127.0.0.1:8080/items' --show-body
+```
+
+By default, the client sends a GET and shows response metadata. For JSON
+responses, it also shows the structure. See [General-purpose HTTP
+requests](#general-purpose-http-requests) for methods, JSON bodies,
+authentication, and TLS settings. With no arguments, either invocation runs
+the network-active PokéAPI workflow.
 
 ```bash
 python apiweave.py
@@ -150,10 +169,11 @@ python apiweave.py --help
 - `--export-json FILE`: save the result to a new JSON file after a successful
   run. The usual terminal result still appears.
 - `--request OPERATION`: send one fixed public demo GET or POST and show response metadata.
-- `--param KEY=VALUE`: add a query parameter to `--request postman-echo`. Repeat
-  for more parameters.
-- `--json OBJECT`: supply one JSON object. Required for `--request postman-echo-post`
-  and rejected in other modes. It cannot be combined with `--param`.
+- `--url URL`: send one request to an authorized API. See [General-purpose HTTP
+  requests](#general-purpose-http-requests) for its options.
+- `--param KEY=VALUE`: repeat to add query parameters with `--url` or `--request postman-echo`.
+- `--json VALUE`: send inline JSON with `--url`. `--request postman-echo-post`
+  requires one JSON object and does not accept `--param`.
 - `--save-response FILE`: save a response snapshot to a new file. Use once with
   `--request` only.
 - `--read-response FILE`: inspect a saved response snapshot offline.
@@ -185,12 +205,12 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.8.1` and exit `0` without network access,
+- `--version`: print `APIWeave 1.9.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
 The no-argument PokéAPI workflow can send network requests. Explicit modes
-(`--request`, `--openapi`, `--html`,
+(`--url`, `--request`, `--openapi`, `--html`,
 `--metadata`, `--read-json`, `--read-response`, `--compare-responses`, and
 `--compare-json`) are mutually
 exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
@@ -244,6 +264,7 @@ Use `apiweave` instead of `python apiweave.py` after installation.
 | HTML tables | `python apiweave.py --html examples/page.html --tables` | None |
 | Website metadata | `python apiweave.py --metadata robots examples/robots.txt` | None |
 | Help or version | `python apiweave.py --help` / `python apiweave.py --version` | None |
+| Authorized HTTP endpoint | `apiweave --url 'http://127.0.0.1:8080/items'` | Active |
 | Fixed demo GET | `python apiweave.py --request jsonplaceholder-post` | Active |
 | PokéAPI chain | `python apiweave.py --limit 1` | Active, unless cached |
 
@@ -287,7 +308,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.8.1                                    | o
+  o | APIWeave v1.9.0                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -345,6 +366,76 @@ Captured excerpt from a cold inspection and a cached repeat:
 ```
 
 Cache hits never report an HTTP status, duration, or decoded HTTP body size.
+
+## General-purpose HTTP requests
+
+Use `--url` with an endpoint you are authorized to contact. These examples assume
+you already have a service listening on the given loopback port:
+
+```bash
+apiweave --url 'http://127.0.0.1:8080/items?active=true' \
+  --param 'tag=books' --param 'tag=maps' --header 'Accept: application/json'
+apiweave --url 'http://127.0.0.1:8080/items' --method POST \
+  --json '{"name":"example"}' --show-body
+apiweave --url 'http://127.0.0.1:8080/items/1' --method PATCH \
+  --json-file patch.json --header 'Content-Type: application/json-patch+json'
+apiweave --url 'https://localhost:8443/items' --method HEAD \
+  --header-env Authorization=APIWEAVE_AUTH --ca-bundle lab-ca.pem --timeout 5
+```
+
+- Omit `--method` for `GET`. Other methods: `HEAD`, `OPTIONS`, `POST`, `PUT`,
+  `PATCH`, and `DELETE`. Only `POST`, `PUT`, and `PATCH` accept a body.
+- Use an explicit `http://` or `https://` URL. Localhost, private addresses,
+  ASCII DNS names, IPv4, bracketed IPv6, and custom ports work. Percent-encode
+  URL punctuation or non-ASCII text where required. URL credentials, fragments,
+  control characters, and IPv6 zone identifiers are rejected.
+- `--param KEY=VALUE` appends an encoded pair, preserving existing parameters
+  and repeated names. The request target is capped at 8 KiB. Up to 32 additions
+  are allowed. Literal and environment-sourced headers share a cap of 32 fields
+  and 16 KiB. Header names must be distinct, ignoring case. The client controls
+  `Host`, framing, connection headers, and `Accept-Encoding: identity`.
+- Supply `--json VALUE` or `--json-file FILE`, not both. The client validates
+  strict UTF-8 JSON up to 64 KiB, rejecting duplicate keys, non-finite numbers,
+  and excessive nesting. It sends the original bytes. `Content-Type` defaults to
+  `application/json`; use `--header` to set another valid media type.
+
+Set `APIWEAVE_AUTH` in the environment with the full header value, including any
+scheme such as `Bearer`. `--header-env` reads only the named variable and requires
+HTTPS. Recognized credential header names require `--header-env`; recognition is
+not comprehensive. Keep secrets out of ordinary CLI arguments, including URLs,
+query parameters, headers, and inline JSON. Arguments may be visible in shell
+history or process listings. No credentials or proxy settings are loaded
+automatically. HTTPS always verifies the certificate and hostname. An explicit
+`--ca-bundle` takes precedence over `REQUESTS_CA_BUNDLE`, then `CURL_CA_BUNDLE`,
+then the default CA bundle.
+
+Stderr shows status, standard reason phrase, elapsed time, media type, and
+decoded body size. Timing runs through receipt or early termination of the
+body. Body size is unavailable after an incomplete read. Empty responses and
+`HEAD` responses have zero body bytes. The socket-operation timeout defaults
+to 10 seconds and accepts `0.1`–`60` seconds. It applies to connection attempts
+and socket I/O, including read inactivity. It does not bound DNS resolution or
+set a total elapsed-time deadline.
+
+The client accepts up to eight informational responses, including `100 Continue`
+and `103 Early Hints`, before the final response on the same connection. It
+rejects protocol upgrades and requires a terminating blank line for each header
+section. Chunked responses require CRLF after each chunk's data and at the end of
+the trailer section. The client accepts spaces and horizontal tabs around
+`Transfer-Encoding: chunked` but rejects conflicting framing.
+
+Stdout shows a bounded structure report for JSON media types. It includes field
+names and types, but no scalar values. `--show-body` explicitly displays escaped
+JSON, UTF-8 text, or a byte representation. This output can expose sensitive
+response data. The client accepts up to 64 KiB of response body and rejects
+compressed, incomplete, or oversized bodies. General-purpose responses are
+never cached or saved as snapshots. Redirects are reported without following
+them or printing their `Location` headers. The client sends no retries and
+never follows links from response bodies.
+
+Exit codes: `0` for a successfully processed 2xx response, `1` for non-2xx
+responses or runtime failures, and `2` for invalid request arguments. HTTP
+errors still show status and any bounded response inspection available.
 
 ## Manual demo requests
 
@@ -421,9 +512,9 @@ at 512 KiB. Non-2xx statuses, transport failures, incomplete responses, oversize
 bodies or output, unsupported encodings, and invalid JSON produce errors on
 stderr and leave stdout empty. HTTP error and redirect bodies are skipped.
 
-Chunked responses require a final CRLF blank line, with or without trailers.
-Python's `http.client` decodes the chunks but does not check that the two-byte
-separator after each chunk's data is CRLF.
+The demo transport applies the same informational response and framing checks
+as `--url`. APIWeave checks each chunk's data separator in addition to the final
+CRLF blank line, with or without trailers.
 
 ### Response snapshots
 
@@ -991,7 +1082,7 @@ APIWeave is a single-command terminal application with five flat modules.
 `apiweave.VERSION` supplies the distribution and application version:
 
 - `apiweave.py` — CLI entry point: argument validation, the PokéAPI workflow,
-  fixed demo requests, snapshot export, and terminal rendering.
+  general-purpose and demo requests, snapshot export, and terminal rendering.
 - `openapi_reader.py` — offline OpenAPI 3.x reader with bounded parsing,
   filtering, and terminal-safe report rendering.
 - `response_snapshot.py` — strict local JSON and snapshot validation, JSON
@@ -1000,12 +1091,12 @@ APIWeave is a single-command terminal application with five flat modules.
 - `html_reader.py` — offline HTML inspection, extraction, and bounded reports.
 - `metadata_reader.py` — offline website metadata readers and bounded reports.
 
-The fixed demo operations use Python's standard-library `http.client` with a
-custom streaming response class. The PokéAPI workflow uses the `requests`
-package. The HTML reader uses `beautifulsoup4` with the built-in `html.parser`.
-All reports are size-bounded and escaped for safe terminal display, error
-messages are sanitized, and the tool performs only the documented, fixed
-requests against public demo services.
+The general-purpose and fixed demo operations use Python's standard-library
+`http.client` with a custom streaming response class. Its framing checks rely on
+CPython's private response hooks for reading status lines and advancing chunks.
+The PokéAPI workflow uses the `requests` package. The HTML reader uses
+`beautifulsoup4` with the built-in `html.parser`. Reports are size-bounded and
+escaped for terminal display.
 
 ## Testing and development
 
@@ -1034,6 +1125,14 @@ at runtime. Use an isolated environment for installation.
 
 ## Python compatibility
 
+- AgentVM: v1.9.0 development and release-candidate verification completed.
+  CPython 3.14.11 passed 164 regression tests; CPython 3.12.15 passed 38 request
+  tests. AW190-R1 resolved all four response-framing findings, and the independent
+  static corrective review passed. All 160 valid baseline long-option spellings
+  and prefixes were preserved. Ruff lint, Ruff formatting, and `git diff --check`
+  passed. The offline wheel build, isolated installation, and installed-command
+  verification passed. GitHub publication and permanent Fedora installation
+  remain pending.
 - AgentVM: v1.8.1 verified on Fedora 44 with CPython 3.14.11:
   151 passing regression tests, zero failures, errors or skips.
   Ruff lint and format checks, isolated wheel build, wheel source identity,

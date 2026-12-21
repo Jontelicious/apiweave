@@ -1,4 +1,4 @@
-"""Inspect local documents, send a demo GET or JSON POST, or run PokéAPI."""
+"""Inspect local documents, send an HTTP request, or run PokéAPI."""
 
 import argparse
 import hashlib
@@ -11,9 +11,18 @@ import tempfile
 import time
 from contextlib import closing, suppress
 from dataclasses import asdict, dataclass
+from functools import partial
 from http import HTTPStatus
-from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
+from http.client import (
+    HTTPConnection,
+    HTTPException,
+    HTTPResponse,
+    HTTPSConnection,
+    IncompleteRead,
+    parse_headers,
+)
 from io import BufferedReader, StringIO
+from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from unicodedata import category
 from urllib.parse import urlencode, urlsplit
@@ -32,11 +41,21 @@ from html_reader import (
 )
 from metadata_reader import PARSERS as METADATA_PARSERS
 from metadata_reader import MetadataError, inspect_metadata
-from openapi_reader import OpenAPIError, inspect_openapi
+from openapi_reader import (
+    MAX_REPORT_BYTES,
+    OpenAPIError,
+    bounded_join,
+    inspect_openapi,
+    read_local_bytes,
+)
 from response_snapshot import (
     MAX_SNAPSHOT_BYTES,
     SNAPSHOT_SCHEMA,
+    TRUNCATION_NOTICE,
     SnapshotError,
+    check_depth,
+    decode_json,
+    describe_structure,
     json_comparison_report,
     json_report,
     load_json,
@@ -54,6 +73,7 @@ REQUEST_OPERATIONS = {
     "postman-echo-post": ("POST", "https://postman-echo.com/post"),
 }
 REQUEST_TIMEOUT = 10
+MAX_INFORMATIONAL_RESPONSES = 8
 REQUEST_MAX_BODY_BYTES = 64 * 1024
 REQUEST_MAX_JSON_BYTES = MAX_SNAPSHOT_BYTES
 REQUEST_MAX_POST_BYTES = 4096
@@ -85,8 +105,43 @@ CREDENTIAL_NAMES = {
 MEDIA_TYPE = re.compile(
     r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
 )
+URL_METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
+JSON_BODY_METHODS = {"POST", "PUT", "PATCH"}
+URL_ONLY_OPTIONS = {
+    "method",
+    "header",
+    "header_env",
+    "json_file",
+    "timeout",
+    "ca_bundle",
+    "show_body",
+}
+MAX_URL_BYTES = 8 * 1024
+MAX_HEADER_BYTES = 16 * 1024
+MAX_URL_FIELDS = 32
+HTTP_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+CONTENT_TYPE = re.compile(
+    rf'{MEDIA_TYPE.pattern}(?: *; *{HTTP_TOKEN}=(?:{HTTP_TOKEN}|"(?:[^"\\]|\\.)*"))*',
+    re.IGNORECASE | re.ASCII,
+)
+RESERVED_REQUEST_HEADERS = {
+    "accept-encoding",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "expect",
+    "forwarded",
+    "host",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+}
 
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -138,30 +193,76 @@ class ResponseError(ValueError):
     """The API response could not be used by the workflow."""
 
 
-# This adapter relies on http.client's response_class hook and its use of
-# readline() for chunk size lines and trailers.
+# CPython's http.client reads status lines, headers, chunk sizes, and trailers
+# through this stream's readline().
 class RequestResponseStream(BufferedReader):
     reading_body = False
+    chunk_metadata_remaining = None
 
     def makefile(self, _mode):
         return self
 
     def readline(self, size=-1):
+        if not self.reading_body:
+            line = super().readline(size)
+            # Leave overlong lines intact for http.client's length check.
+            if len(line) == size:
+                return line
+            if not line.endswith(b"\n"):
+                raise ResponseError("Response headers were incomplete.")
+            ending = b"\r\n" if line.endswith(b"\r\n") else b"\n"
+            name, colon, value = line[: -len(ending)].partition(b":")
+            if colon and name.lower() == b"transfer-encoding":
+                # Normalize before http.client decides how to read the body.
+                return name + colon + b" " + value.strip(b" \t") + ending
+            return line
+
+        remaining = self.chunk_metadata_remaining
+        if remaining is not None:
+            limit = remaining + 1
+            size = limit if size < 0 else min(size, limit)
         line = super().readline(size)
+        if remaining is not None:
+            if len(line) > remaining:
+                raise ResponseError("Response chunk metadata exceeds the 64 KiB limit.")
+            self.chunk_metadata_remaining -= len(line)
         # http.client can accept EOF as the final blank line in a chunked body.
-        if self.reading_body and not line.endswith(b"\r\n"):
+        if not line.endswith(b"\r\n"):
             raise IncompleteRead(b"")
         return line
 
 
 class RequestResponse(HTTPResponse):
-    def __init__(self, sock, *args, **kwargs):
+    def __init__(self, sock, *args, chunk_metadata_limit=None, **kwargs):
         self._stream = RequestResponseStream(sock.makefile("rb", buffering=0))
+        self._stream.chunk_metadata_remaining = chunk_metadata_limit
         super().__init__(self._stream, *args, **kwargs)
+
+    def _read_status(self):
+        # Intercept all 1xx here so CPython's begin() cannot skip any 100s
+        # outside our limit. Its parser still handles the final response.
+        for count in range(MAX_INFORMATIONAL_RESPONSES + 1):
+            version, status, reason = super()._read_status()
+            if status >= 200:
+                return version, status, reason
+            if status == HTTPStatus.SWITCHING_PROTOCOLS:
+                raise ResponseError("HTTP protocol upgrades are unsupported.")
+            if count == MAX_INFORMATIONAL_RESPONSES:
+                raise ResponseError("Too many informational HTTP responses.")
+            parse_headers(self.fp)
 
     def begin(self):
         super().begin()
         self._stream.reading_body = True
+
+    def _get_chunk_left(self):
+        # CPython sets chunk_left to zero after consuming exactly the data.
+        # Consume and check the separator before delegating the next chunk.
+        if self.chunk_left == 0:
+            if self._safe_read(2) != b"\r\n":
+                raise IncompleteRead(b"")
+            self.chunk_left = None
+        return super()._get_chunk_left()
 
 
 @dataclass(frozen=True)
@@ -676,9 +777,10 @@ def run_json_comparison(paths, *, json_path=None):
     return 0
 
 
-def request_tls_context():
+def request_tls_context(ca_bundle=None):
     ca_bundle = (
-        os.environ.get("REQUESTS_CA_BUNDLE")
+        ca_bundle
+        or os.environ.get("REQUESTS_CA_BUNDLE")
         or os.environ.get("CURL_CA_BUNDLE")
         or requests.certs.where()
     )
@@ -698,6 +800,10 @@ def read_request_body(response):
     if status == HTTPStatus.PARTIAL_CONTENT:
         raise ResponseError("Response body was incomplete (HTTP 206).")
 
+    return read_bounded_body(response)
+
+
+def read_bounded_body(response, *, check_declared_size=False):
     encoding = response.getheader("Content-Encoding", "identity").strip().lower()
     if encoding != "identity":
         raise ResponseError("Response used unsupported content encoding.")
@@ -706,7 +812,11 @@ def read_request_body(response):
     content_length = response.getheader("Content-Length")
     expected_size = response.length
     if transfer_encoding is not None:
-        if transfer_encoding.lower() != "chunked" or content_length is not None:
+        if (
+            transfer_encoding.strip(" \t").lower() != "chunked"
+            or content_length is not None
+            or not response.chunked
+        ):
             raise ResponseError(
                 "Response used unsupported or conflicting transfer framing."
             )
@@ -714,6 +824,13 @@ def read_request_body(response):
         expected_size is None or not re.fullmatch(r"[0-9]+", content_length.strip())
     ):
         raise ResponseError("Response body had an invalid Content-Length.")
+
+    if (
+        check_declared_size
+        and expected_size is not None
+        and expected_size > REQUEST_MAX_BODY_BYTES
+    ):
+        raise ResponseError("Response body exceeds the 64 KiB limit.")
 
     # A fixed buffer also bounds reads when transfer framing is malformed.
     buffer = bytearray(REQUEST_MAX_BODY_BYTES + 1)
@@ -964,17 +1081,326 @@ def run_request(
     return 1
 
 
+def url_request_target(url, params):
+    if len(url) > MAX_URL_BYTES or not re.fullmatch(r"[!-~]+", url):
+        raise ValueError("--url must be an ASCII URL of at most 8 KiB")
+    try:
+        target = urlsplit(url)
+        if target.scheme not in {"http", "https"} or "#" in url:
+            raise ValueError
+        if target.netloc.startswith("["):
+            authority = re.fullmatch(
+                r"\[([0-9A-Fa-f:.]+)\](?::[0-9]{1,5})?", target.netloc
+            )
+            if not authority:
+                raise ValueError
+            IPv6Address(authority[1])
+        else:
+            authority = re.fullmatch(r"([A-Za-z0-9.-]+)(?::[0-9]{1,5})?", target.netloc)
+            if not authority:
+                raise ValueError
+            name = authority[1].removesuffix(".")
+            if re.fullmatch(r"[0-9.]+", name):
+                IPv4Address(authority[1])
+            elif len(name) > 253 or not all(
+                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in name.split(".")
+            ):
+                raise ValueError
+        if target.port == 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError(
+            "--url requires HTTP or HTTPS, a valid host and port, "
+            "and no credentials or fragment"
+        ) from None
+
+    path = target.path or "/"
+    query = target.query
+    if (
+        not re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:@%/-]+", path)
+        or not re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*", query)
+        or re.search(
+            r"%(?![0-9a-f]{2})|%(?:[01][0-9a-f]|7f)", path + "?" + query, re.IGNORECASE
+        )
+    ):
+        raise ValueError("--url path or query contains invalid characters or escapes")
+
+    if len(params) > MAX_URL_FIELDS or sum(map(len, params)) > MAX_URL_BYTES:
+        raise ValueError("--param exceeds the count or request-target limit")
+    pairs = []
+    for index, param in enumerate(params, start=1):
+        key, equals, value = param.partition("=")
+        if not key or not equals:
+            raise ValueError(f"--param #{index} must be KEY=VALUE with a nonempty key")
+        if any(category(char) in {"Cc", "Cf", "Cs"} for char in key + value):
+            raise ValueError(
+                f"--param #{index} contains a control or invalid character"
+            )
+        pairs.append((key, value))
+    if pairs:
+        query = f"{query}&{urlencode(pairs)}" if query else urlencode(pairs)
+    request_target = f"{path}?{query}" if query or "?" in url else path
+    if len(request_target) > MAX_URL_BYTES:
+        raise ValueError("Encoded request target exceeds the 8 KiB limit")
+    return target, request_target
+
+
+def url_request_headers(scheme, literal, environment):
+    if len(literal) + len(environment) > MAX_URL_FIELDS:
+        raise ValueError("Specify at most 32 custom headers")
+    custom = {}
+    size = 0
+    for inputs, option, separator in (
+        (literal, "--header", ":"),
+        (environment, "--header-env", "="),
+    ):
+        for index, item in enumerate(inputs, start=1):
+            label = f"{option} #{index}"
+            name, marker, value = item.partition(separator)
+            if not marker or not re.fullmatch(HTTP_TOKEN, name):
+                raise ValueError(f"{label} requires a valid HTTP header name")
+            name = name.lower()
+            if name in RESERVED_REQUEST_HEADERS or name.startswith("x-forwarded-"):
+                raise ValueError(f"{label} uses a reserved transport header")
+            if name in custom:
+                raise ValueError(f"{label} repeats a header name")
+            if option == "--header-env":
+                if scheme != "https":
+                    raise ValueError("--header-env requires HTTPS")
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+                    raise ValueError(
+                        f"{label} requires a valid environment variable name"
+                    )
+                value = os.environ.get(value)
+                if value is None or not value.strip(" "):
+                    raise ValueError(
+                        f"{label} environment variable is missing or empty"
+                    )
+                if value.startswith(" "):
+                    raise ValueError(f"{label} value starts with whitespace")
+            elif credential_like_name(name) or name in {
+                "x-access-token",
+                "x-auth-token",
+                "x-csrf-token",
+            }:
+                raise ValueError(
+                    f"{label} uses a credential-like name; use --header-env"
+                )
+
+            size += len(name) + len(value) + 4
+            if size > MAX_HEADER_BYTES:
+                raise ValueError("Custom headers exceed the 16 KiB limit")
+            if not re.fullmatch(r"[ -~]*", value):
+                raise ValueError(f"{label} value must contain only printable ASCII")
+            value = value.strip(" ")
+            if name == "content-type" and not CONTENT_TYPE.fullmatch(value):
+                raise ValueError(f"{label} requires a valid Content-Type")
+            custom[name] = value
+    return {
+        "accept": "application/json",
+        "accept-encoding": "identity",
+        "user-agent": f"APIWeave/{VERSION}",
+        **custom,
+    }
+
+
+def url_request_json(inline, filename):
+    option = "--json-file" if filename is not None else "--json"
+    try:
+        if filename is not None:
+            body = read_local_bytes(filename, REQUEST_MAX_BODY_BYTES, ResponseError)
+        else:
+            body = inline.encode("utf-8")
+    except (OSError, ValueError):
+        raise ValueError(f"{option} must supply readable UTF-8 JSON") from None
+    if len(body) > REQUEST_MAX_BODY_BYTES:
+        raise ValueError(f"{option} body exceeds the 64 KiB limit")
+    try:
+        check_depth(decode_json(body), subject="Request JSON")
+    except SnapshotError as error:
+        raise ValueError(f"{option}: {error}") from None
+    except RecursionError:
+        raise ValueError(f"{option} JSON is nested too deeply") from None
+    except ValueError:
+        raise ValueError(f"{option} must contain valid UTF-8 JSON") from None
+    return body
+
+
+def display_url_body(body, media_type, show_body):
+    if not body:
+        return
+    media_type = media_type or ""
+    if media_type == "application/json" or media_type.endswith("+json"):
+        try:
+            data = decode_json(body)
+            check_depth(data)
+        except (ValueError, RecursionError):
+            if show_body:
+                print(
+                    json.dumps(
+                        body.decode("utf-8", errors="replace"), ensure_ascii=True
+                    )
+                )
+            raise ResponseError(
+                "Response contained invalid or unsupported JSON."
+            ) from None
+        if show_body:
+            output = format_bounded_json(data)
+            if output is None:
+                raise ResponseError("Formatted JSON exceeds the 512 KiB limit.")
+        else:
+            output = bounded_join(
+                describe_structure(data),
+                "\n",
+                limit=MAX_REPORT_BYTES - 1,
+                notice=TRUNCATION_NOTICE,
+            )
+        print(output)
+    elif show_body:
+        if media_type.startswith("text/"):
+            print(json.dumps(body.decode("utf-8", errors="replace"), ensure_ascii=True))
+        else:
+            print(ascii(body))
+
+
+def run_url_request(
+    target, path, *, method, headers, body, timeout, ca_bundle, show_body
+):
+    if target.scheme == "https":
+        try:
+            if ca_bundle is not None and not (
+                os.path.isfile(ca_bundle) or os.path.isdir(ca_bundle)
+            ):
+                raise ValueError
+            context = request_tls_context(ca_bundle)
+        except (OSError, ValueError):
+            report("[ERROR]", "TLS CA bundle is missing or invalid.", RED)
+            return 1
+        connect = partial(HTTPSConnection, context=context)
+    else:
+        connect = HTTPConnection
+
+    report("[REQUEST]", f"{method} {target.scheme}://{target.netloc}", LAVENDER)
+    start = time.perf_counter()
+    try:
+        with closing(
+            connect(target.hostname, target.port, timeout=timeout)
+        ) as connection:
+            connection.response_class = partial(
+                RequestResponse, chunk_metadata_limit=REQUEST_MAX_BODY_BYTES
+            )
+            connection.request(method, path, body=body, headers=headers)
+            with connection.getresponse() as response:
+                status = response.status
+                successful = 200 <= status < 300
+                response_body = None
+                try:
+                    if method == "HEAD" or status in (204, 205, 304):
+                        response_body = b""
+                    else:
+                        response_body = read_bounded_body(
+                            response, check_declared_size=True
+                        )
+                finally:
+                    metadata = response_metadata(
+                        method,
+                        status,
+                        response.getheader("Content-Type", ""),
+                        (time.perf_counter() - start) * 1000,
+                        len(response_body) if response_body is not None else None,
+                    )
+                    report_inspection(metadata)
+                    if not successful:
+                        note = (
+                            " Redirects are not followed."
+                            if 300 <= status < 400 and status != 304
+                            else ""
+                        )
+                        report("[ERROR]", f"Request returned HTTP {status}.{note}", RED)
+        display_url_body(response_body, metadata.media_type, show_body)
+    except ResponseError as error:
+        message = str(error)
+    except TimeoutError:
+        message = "HTTP request timed out."
+    except ssl.SSLCertVerificationError:
+        message = "TLS certificate or hostname verification failed."
+    except ssl.SSLError:
+        message = "TLS connection failed."
+    except (OSError, HTTPException, ValueError):
+        message = "HTTP transport failed while connecting or reading the response."
+    else:
+        return 0 if successful else 1
+
+    report("[ERROR]", message, RED)
+    return 1
+
+
+def run_url_mode(parser, args):
+    if args.keys() - URL_ONLY_OPTIONS - {"url", "param", "json"}:
+        parser.usage_error("--url accepts only general-purpose request options")
+    if (
+        len(args["url"]) != 1
+        or args.get("show_body", 0) > 1
+        or any(
+            len(args.get(name, ())) > 1
+            for name in ("method", "json", "json_file", "timeout", "ca_bundle")
+        )
+    ):
+        parser.usage_error(
+            "Specify --url and each single-value request option only once"
+        )
+    method = args.get("method", ("GET",))[0]
+    timeout = args.get("timeout", (REQUEST_TIMEOUT,))[0]
+    if not 0.1 <= timeout <= 60:
+        parser.usage_error("--timeout must be between 0.1 and 60 seconds")
+    inline = args.get("json", (None,))[0]
+    filename = args.get("json_file", (None,))[0]
+    if inline is not None and filename is not None:
+        parser.usage_error("--json and --json-file cannot be combined")
+    has_body = inline is not None or filename is not None
+    if has_body and method not in JSON_BODY_METHODS:
+        parser.usage_error("JSON bodies require --method POST, PUT, or PATCH")
+    ca_bundle = args.get("ca_bundle", (None,))[0]
+    try:
+        target, path = url_request_target(args["url"][0], args.get("param", ()))
+        if ca_bundle is not None and (
+            target.scheme != "https" or not ca_bundle or "\0" in ca_bundle
+        ):
+            raise ValueError("--ca-bundle requires an HTTPS URL and a valid path")
+        headers = url_request_headers(
+            target.scheme, args.get("header", ()), args.get("header_env", ())
+        )
+        body = url_request_json(inline, filename) if has_body else None
+    except ValueError as error:
+        parser.usage_error(str(error))
+    if body is not None:
+        headers.setdefault("content-type", "application/json")
+    print(render_banner(sys.stderr), end="\n\n", file=sys.stderr)
+    return run_url_request(
+        target,
+        path,
+        method=method,
+        headers=headers,
+        body=body,
+        timeout=timeout,
+        ca_bundle=ca_bundle,
+        show_body=bool(args.get("show_body")),
+    )
+
+
 def main(argv=None):
     metadata_types = ", ".join(METADATA_PARSERS)
     parser = BannerParser(
         description="Inspect local JSON, HTML, website metadata, OpenAPI, or response "
-        "snapshots, send a demo request, or follow the PokéAPI chain.",
+        "snapshots, send an HTTP request, or follow the PokéAPI chain.",
         epilog=(
             "Examples:\n"
             "  apiweave --read-json examples/document.json --json-path /data/0\n"
             "  apiweave --metadata headers examples/headers.txt\n"
             "  apiweave --html examples/page.html --tables\n"
             "  apiweave --openapi examples/openapi.json --openapi-method GET\n"
+            "  apiweave --url http://127.0.0.1:8080/items --param page=1\n"
             "  apiweave --limit 2  # Network-active PokéAPI workflow\n"
             "From the checkout, use python apiweave.py in place of apiweave."
         ),
@@ -983,8 +1409,8 @@ def main(argv=None):
     )
     if hasattr(parser, "color"):
         parser.color = False
-    # Keep the existing --help abbreviation now that --html also starts with --h.
-    parser.add_argument("--h", action="help", help=argparse.SUPPRESS)
+    # Keep the existing --help abbreviations alongside --html and --header.
+    parser.add_argument("--h", "--he", action="help", help=argparse.SUPPRESS)
     parser.add_argument(
         "--version",
         action="store_true",
@@ -1002,6 +1428,17 @@ def main(argv=None):
         metavar=("TYPE", "FILE"),
         default=argparse.SUPPRESS,
         help=f"Inspect local website metadata: {metadata_types}",
+    )
+    # --method must not steal existing --metadata prefixes.
+    modes.add_argument(
+        "--m",
+        "--me",
+        "--met",
+        dest="metadata",
+        nargs=2,
+        action="append",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     modes.add_argument(
         "--html",
@@ -1025,6 +1462,13 @@ def main(argv=None):
         action="append",
         default=argparse.SUPPRESS,
         help="Send one fixed public demo GET or POST and show response metadata",
+    )
+    modes.add_argument(
+        "--url",
+        action="append",
+        metavar="URL",
+        default=argparse.SUPPRESS,
+        help="Send one request to an explicitly authorized HTTP or HTTPS endpoint",
     )
     modes.add_argument(
         "--read-json",
@@ -1097,6 +1541,13 @@ def main(argv=None):
         help="Select a JSON Pointer, including '' for root (requires --read-json, --read-response, or --compare-json)",
     )
     json_group.add_argument(
+        "--json-",
+        dest="json_path",
+        action="append",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    json_group.add_argument(
         "--depth",
         type=int,
         action="append",
@@ -1124,6 +1575,13 @@ def main(argv=None):
         action="count",
         default=argparse.SUPPRESS,
         help="Extract table rows and cells (requires --html; excludes --select)",
+    )
+    html_group.add_argument(
+        "--t",
+        dest="tables",
+        action="count",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     html_group.add_argument(
         "--output",
@@ -1161,14 +1619,14 @@ def main(argv=None):
         action="append",
         metavar="KEY=VALUE",
         default=argparse.SUPPRESS,
-        help="Add a query parameter to --request postman-echo (repeatable)",
+        help="Add a query parameter with --url or --request postman-echo (repeatable)",
     )
     request_group.add_argument(
         "--json",
         action="append",
-        metavar="OBJECT",
+        metavar="VALUE",
         default=argparse.SUPPRESS,
-        help="Send one JSON object with --request postman-echo-post (required for POST)",
+        help="Send JSON with --url; --request postman-echo-post requires one object",
     )
     # --json-path must not steal the existing POST --json abbreviations.
     request_group.add_argument(
@@ -1196,6 +1654,59 @@ def main(argv=None):
         type=file_path,
         default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
+    )
+    url_group = parser.add_argument_group(
+        "General-purpose request options",
+        "Requires --url. Also accepts the shared --param and --json options.",
+    )
+    url_group.add_argument(
+        "--method",
+        action="append",
+        choices=URL_METHODS,
+        default=argparse.SUPPRESS,
+        help="HTTP method (default: GET)",
+    )
+    url_group.add_argument(
+        "--header",
+        action="append",
+        metavar="'NAME: VALUE'",
+        default=argparse.SUPPRESS,
+        help="Add a nonsecret HTTP header (repeatable)",
+    )
+    url_group.add_argument(
+        "--header-env",
+        action="append",
+        metavar="NAME=ENV_VAR",
+        default=argparse.SUPPRESS,
+        help="Read a header value from a named environment variable (HTTPS only; repeatable)",
+    )
+    url_group.add_argument(
+        "--json-file",
+        action="append",
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Send JSON from a regular local file (excludes --json)",
+    )
+    url_group.add_argument(
+        "--timeout",
+        action="append",
+        type=float,
+        metavar="SECONDS",
+        default=argparse.SUPPRESS,
+        help="Socket-operation timeout, 0.1-60 seconds (default: 10; not a total deadline)",
+    )
+    url_group.add_argument(
+        "--ca-bundle",
+        action="append",
+        metavar="PATH",
+        default=argparse.SUPPRESS,
+        help="Use a CA bundle or certificate directory for verified HTTPS",
+    )
+    url_group.add_argument(
+        "--show-body",
+        action="count",
+        default=argparse.SUPPRESS,
+        help="Display the escaped response body, which may contain sensitive data",
     )
     pokeapi_group = parser.add_argument_group("PokéAPI options")
     pokeapi_group.add_argument(
@@ -1230,6 +1741,10 @@ def main(argv=None):
             parser.usage_error("--version cannot be combined with other options")
         print(f"APIWeave {VERSION}")
         return 0
+    if "url" in args:
+        return run_url_mode(parser, args)
+    if URL_ONLY_OPTIONS & args.keys():
+        parser.usage_error("General-purpose request options require --url")
     metadata = args.get("metadata")
     if metadata:
         if len(metadata) != 1 or args.keys() != {"metadata"}:

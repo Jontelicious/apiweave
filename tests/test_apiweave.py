@@ -148,7 +148,7 @@ class RequestModeTests(unittest.TestCase):
             "--openapi",
             "--html FILE",
             "--param KEY=VALUE",
-            "--json OBJECT",
+            "--json VALUE",
             "--save-response FILE",
             "--read-response FILE",
             "--compare-responses BEFORE AFTER",
@@ -746,6 +746,19 @@ class RequestModeTests(unittest.TestCase):
                     self.assertIn("body size unavailable", stderr)
                 self.assertTrue(response.closed)
 
+    def test_demo_chunk_separator_and_transfer_encoding_whitespace(self):
+        response = http_response(
+            b"2\r\n{}XX0\r\n\r\n", headers=("Transfer-Encoding: chunked",)
+        )
+        self.assert_failure(
+            self.request(response), "Response body was incomplete or malformed."
+        )
+        response = http_response(
+            b"2\r\n{}\r\n0\r\n\r\n", headers=("Transfer-Encoding: \tchunked \t",)
+        )
+        status, stdout, stderr = self.request(response)
+        self.assertEqual((status, stdout), (0, "{}\n"), stderr)
+
     def test_incomplete_and_encoded_bodies(self):
         for body, headers, error in (
             (b"{}", ("Content-Length: 4",), "Response body was incomplete."),
@@ -959,10 +972,10 @@ class BannerPresentationTests(unittest.TestCase):
         with patch.object(apiweave, "VERSION", "9.9.9"):
             rebuilt = "".join(text for text, _colour in apiweave._banner_segments())
         self.assertIn("APIWeave v9.9.9", rebuilt)
-        self.assertEqual(apiweave.VERSION, "1.8.1")
-        self.assertIn("APIWeave v1.8.1", apiweave.BANNER)
-        self.assertNotIn("1.8.0", apiweave.BANNER)
-        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.8.1\n", ""))
+        self.assertEqual(apiweave.VERSION, "1.9.0")
+        self.assertIn("APIWeave v1.9.0", apiweave.BANNER)
+        self.assertNotIn("1.8.1", apiweave.BANNER)
+        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.9.0\n", ""))
 
     def test_readme_banner_example_matches_banner(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
@@ -1440,7 +1453,7 @@ class JsonInspectionTests(unittest.TestCase):
             XDG_CACHE_HOME=str(self.directory / "cache"),
         )
         for args, expected, message in (
-            (("--version",), 0, "APIWeave 1.8.1"),
+            (("--version",), 0, "APIWeave 1.9.0"),
             (("--help",), 0, "--read-json FILE"),
             (
                 ("--read-json=./" + self.path.name, "--json-path", "/data/0"),
@@ -3415,6 +3428,25 @@ class HtmlExportTests(unittest.TestCase):
 
 
 class ExistingModeTests(unittest.TestCase):
+    def test_general_request_flags_preserve_existing_prefixes(self):
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        for alias, full, args in (
+            ("--he", "--help", ()),
+            ("--m", "--metadata", ("headers", str(examples / "headers.txt"))),
+            ("--me", "--metadata", ("headers", str(examples / "headers.txt"))),
+            ("--met", "--metadata", ("headers", str(examples / "headers.txt"))),
+            (
+                "--json-",
+                "--json-path",
+                ("/data/0", "--read-json", str(examples / "document.json")),
+            ),
+            ("--t", "--tables", ("--html", str(examples / "page.html"))),
+        ):
+            with self.subTest(alias=alias):
+                result = run_cli(alias, *args)
+                self.assertEqual(result[0], 0, result[2])
+                self.assertEqual(result, run_cli(full, *args))
+
     def test_pokeapi_default_dispatch_and_limit_abbreviation(self):
         for args, limit in (((), 1), (("--lim", "2"), 2)):
             with (
