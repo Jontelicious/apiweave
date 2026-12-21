@@ -7,8 +7,8 @@ authorized HTTP and HTTPS endpoints with `--url`. It also inspects local API
 documentation, JSON, HTML, and website metadata, and demonstrates a live API
 request chain with PokéAPI.
 
-Development and release-candidate verification are complete for v1.9.0. GitHub
-publication and permanent Fedora installation are pending.
+[v1.9.0 is published on GitHub](https://github.com/Jontelicious/apiweave/releases/tag/v1.9.0).
+Permanent Fedora installation of that release remains pending.
 
 ![APIWeave v1.8.1 terminal banner](docs/banner.png)
 
@@ -53,7 +53,7 @@ APIWeave does not retrieve the original school API flag.
 
 ## Setup on Linux
 
-You need Git and Python 3.10 or later with `venv` and pip. Installing dependencies,
+For this checkout, you need Git and Python 3.11.5 or later with `venv` and pip. Installing dependencies,
 fetching uncached PokéAPI data, and sending demo requests require internet access.
 If repository access is restricted, authenticate with GitHub before cloning.
 
@@ -339,11 +339,9 @@ completed PokéAPI request. Inspection sends no additional requests. It writes
 to stderr and can be combined with `--limit`, `--offset`, and `--export-json`.
 
 Duration is wall-clock time measured with a monotonic timer around the Requests
-call. It includes connection setup when needed, response headers, downloading,
-and decompression. It excludes JSON parsing, cache writes, and display.
-Decoded body size counts the bytes after HTTP content decoding (for example,
-gzip decompression), before JSON parsing. It is not the network transfer size
-or the `Content-Length` header.
+request. It includes connection setup when needed, response headers, and body
+reads. It excludes JSON parsing, cache writes, and display. The displayed body
+size counts the identity-encoded response bytes read before JSON parsing.
 
 The status phrase comes from the standard HTTP status table. Media types appear
 without parameters; missing or invalid values are marked unavailable. Request
@@ -366,6 +364,8 @@ Captured excerpt from a cold inspection and a cached repeat:
 ```
 
 Cache hits never report an HTTP status, duration, or decoded HTTP body size.
+PokéAPI requests use identity encoding and reject bodies above 2 MiB before
+parsing. Oversized cache entries are ignored so normal fetching can resume.
 
 ## General-purpose HTTP requests
 
@@ -1115,7 +1115,7 @@ ruff format --check .
 ```
 
 The direct runtime dependencies are declared in `requirements.txt`, with pinned
-Requests and Beautiful Soup versions and compatible urllib3 and Soup Sieve ranges.
+Requests and Beautiful Soup versions. The current source requires urllib3 2.8.0 or later within the 2.x series and Soup Sieve 3.0.2 or later below 5. These minimums follow upstream security fixes.
 Setuptools reads the same file for distribution metadata using its beta dynamic
 file directive. Keep it to PEP 508 requirements (and comments); if pip-only
 options or directives are needed for coursework, switch to static project
@@ -1131,8 +1131,8 @@ at runtime. Use an isolated environment for installation.
   static corrective review passed. All 160 valid baseline long-option spellings
   and prefixes were preserved. Ruff lint, Ruff formatting, and `git diff --check`
   passed. The offline wheel build, isolated installation, and installed-command
-  verification passed. GitHub publication and permanent Fedora installation
-  remain pending.
+  verification passed. The release was subsequently published on GitHub.
+  Permanent Fedora installation remains pending.
 - AgentVM: v1.8.1 verified on Fedora 44 with CPython 3.14.11:
   151 passing regression tests, zero failures, errors or skips.
   Ruff lint and format checks, isolated wheel build, wheel source identity,
@@ -1185,8 +1185,9 @@ at runtime. Use an isolated environment for installation.
   AW160-F01 is closed; AW140-L01 is retained. Accepted evidence:
   `APIWeave-v160-Mint-JOuz0l.log`, SHA-256
   `778d16c88ab6ef1c6bf820d873240fbecd7df711cb45cad691197ce2a1e8d63e`.
-- Python 3.10 is the intended minimum. Compatibility with 3.10 and 3.11 has
-  not been verified for this release.
+- Current source requires Python 3.11.5 or later for the patched Soup Sieve line.
+  The release verification records above describe the versions and dependency
+  sets tested at the time. This minimum does not alter older release tags.
 
 ## Troubleshooting
 

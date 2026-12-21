@@ -3460,10 +3460,59 @@ class ExistingModeTests(unittest.TestCase):
                     limit, 0, export_json=None, inspect_responses=False
                 )
 
+    def test_pokeapi_oversize_response_is_not_cached(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"XDG_CACHE_HOME": directory}),
+            patch("apiweave.POKEAPI_MAX_BODY_BYTES", 8),
+            patch("apiweave.requests.Session") as session,
+        ):
+            response = requests.Response()
+            response.status_code = 200
+            response.raw = BytesIO(b'{"x":123}')
+            transport = session.return_value.__enter__.return_value
+            transport.merge_environment_settings.return_value = {"stream": True}
+            send = transport.get_adapter.return_value.send
+            send.return_value = response
+
+            with self.assertRaisesRegex(apiweave.ResponseError, "exceeds the 2 MiB"):
+                apiweave.get_json(apiweave.SPECIES_LIST_URL, dict)
+
+            self.assertTrue(send.call_args.kwargs["stream"])
+            self.assertFalse((Path(directory) / "apiweave").exists())
+
+    def test_pokeapi_oversize_cache_falls_back_to_bounded_response(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"XDG_CACHE_HOME": directory}),
+            patch("apiweave.POKEAPI_MAX_BODY_BYTES", 8),
+            patch("apiweave.requests.Session") as session,
+        ):
+            cache_dir = Path(directory) / "apiweave"
+            cache_dir.mkdir()
+            digest = apiweave.hashlib.sha256(
+                apiweave.SPECIES_LIST_URL.encode()
+            ).hexdigest()
+            cache_path = cache_dir / f"{digest}.json"
+            cache_path.write_bytes(b'{"x":123}')
+            response = requests.Response()
+            response.status_code = 200
+            response.raw = BytesIO(b'{"x":12}')
+            transport = session.return_value.__enter__.return_value
+            transport.merge_environment_settings.return_value = {"stream": True}
+            send = transport.get_adapter.return_value.send
+            send.return_value = response
+
+            result = apiweave.get_json(apiweave.SPECIES_LIST_URL, dict)
+            self.assertEqual(result, ({"x": 12}, False))
+            self.assertEqual(cache_path.read_bytes(), b'{"x":12}')
+            send.assert_called_once()
+
     def test_pokeapi_inspection_cache_and_export(self):
         species_url = "https://pokeapi.co/api/v2/pokemon-species/1/"
         chain_url = "https://pokeapi.co/api/v2/evolution-chain/1/"
         responses = []
+        response_sizes = []
         for url, data in (
             (
                 apiweave.SPECIES_LIST_URL,
@@ -3479,8 +3528,10 @@ class ExistingModeTests(unittest.TestCase):
             response.request = requests.Request("GET", url).prepare()
             response.status_code = 200
             response.headers["Content-Type"] = "application/json; charset=utf-8"
-            response.raw = BytesIO(json.dumps(data).encode("utf-8"))
+            encoded = json.dumps(data).encode("utf-8")
+            response.raw = BytesIO(encoded)
             responses.append(response)
+            response_sizes.append(len(encoded))
 
         with (
             TemporaryDirectory() as directory,
@@ -3488,7 +3539,8 @@ class ExistingModeTests(unittest.TestCase):
         ):
             transport = session.return_value.__enter__.return_value
             transport.merge_environment_settings.return_value = {}
-            transport.get.side_effect = responses
+            send = transport.get_adapter.return_value.send
+            send.side_effect = responses
             output = Path(directory) / "result.json"
             with patch.dict(os.environ, {"XDG_CACHE_HOME": directory}):
                 status, stdout, stderr = run_cli("--inspect")
@@ -3497,13 +3549,17 @@ class ExistingModeTests(unittest.TestCase):
                 self.assertEqual(
                     stderr.count("[INSPECT] HTTP | GET | 200 OK | application/json"), 3
                 )
-                for response in responses:
-                    self.assertIn(f"{len(response.content)} B decoded", stderr)
-                self.assertEqual(transport.get.call_count, 3)
+                for size in response_sizes:
+                    self.assertIn(f"{size} B decoded", stderr)
+                self.assertEqual(send.call_count, 3)
+                for call in send.call_args_list:
+                    self.assertEqual(
+                        call.args[0].headers["Accept-Encoding"], "identity"
+                    )
                 cache_files = list((Path(directory) / "apiweave").glob("*.json"))
                 self.assertEqual(len(cache_files), 3)
 
-                transport.get.side_effect = AssertionError("Unexpected network")
+                send.side_effect = AssertionError("Unexpected network")
                 status, stdout, stderr = run_cli(
                     "--inspect", "--export-json", str(output)
                 )
@@ -3512,7 +3568,7 @@ class ExistingModeTests(unittest.TestCase):
                 self.assertEqual(
                     stderr.count("[INSPECT] cache | no HTTP request sent"), 3
                 )
-                self.assertEqual(transport.get.call_count, 3)
+                self.assertEqual(send.call_count, 3)
                 self.assertEqual(
                     json.loads(output.read_text(encoding="utf-8")),
                     {

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "apiweave"
 description = "API & Web Data Inspection Toolkit"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11.5"
 dynamic = ["version", "dependencies"]
 
 [project.scripts]
