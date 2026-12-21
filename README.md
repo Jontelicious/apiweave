@@ -340,7 +340,7 @@ to stderr and can be combined with `--limit`, `--offset`, and `--export-json`.
 
 Duration is wall-clock time measured with a monotonic timer around the Requests
 call. It includes connection setup when needed, response headers, downloading,
-and decompression. It excludes JSON parsing, cache writes, and display.
+for the identity-encoded PokéAPI body. It excludes JSON parsing, cache writes, and display.
 Decoded body size counts the bytes after HTTP content decoding (for example,
 gzip decompression), before JSON parsing. It is not the network transfer size
 or the `Content-Length` header.
@@ -366,6 +366,8 @@ Captured excerpt from a cold inspection and a cached repeat:
 ```
 
 Cache hits never report an HTTP status, duration, or decoded HTTP body size.
+PokéAPI requests use identity encoding and reject bodies above 2 MiB before
+parsing. Oversized cache entries are ignored so normal fetching can resume.
 
 ## General-purpose HTTP requests
 

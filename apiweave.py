@@ -67,6 +67,7 @@ from response_snapshot import (
 SPECIES_LIST_URL = "https://pokeapi.co/api/v2/pokemon-species/"
 TIMEOUT = (3.05, 10)
 CACHE_SECONDS = 24 * 60 * 60
+POKEAPI_MAX_BODY_BYTES = 2 * 1024 * 1024
 REQUEST_OPERATIONS = {
     "jsonplaceholder-post": ("GET", "https://jsonplaceholder.typicode.com/posts/1"),
     "postman-echo": ("GET", "https://postman-echo.com/get?demo=apiweave"),
@@ -430,7 +431,10 @@ def evolution_family(data, selected_name):
 
 def get_json(url, parse, *, params=None, on_response=None):
     """Read a fresh cached response or fetch and validate JSON before saving it."""
-    request_url = requests.Request("GET", url, params=params).prepare().url
+    headers = requests.utils.default_headers()
+    headers["Accept-Encoding"] = "identity"
+    request = requests.Request("GET", url, params=params, headers=headers).prepare()
+    request_url = request.url
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
     if not cache_home.is_absolute():
         cache_home = Path.home() / ".cache"
@@ -441,7 +445,9 @@ def get_json(url, parse, *, params=None, on_response=None):
     cached = None
     try:
         if time.time() - cache_file.stat().st_mtime < CACHE_SECONDS:
-            cached = (parse(json.loads(cache_file.read_bytes())), True)
+            cached_body = read_local_bytes(cache_file, POKEAPI_MAX_BODY_BYTES, ResponseError)
+            if len(cached_body) <= POKEAPI_MAX_BODY_BYTES:
+                cached = (parse(json.loads(cached_body)), True)
     except (OSError, ValueError, RecursionError):
         pass
     if cached is not None:
@@ -451,15 +457,13 @@ def get_json(url, parse, *, params=None, on_response=None):
 
     with requests.Session() as session:
         settings = session.merge_environment_settings(
-            request_url, proxies={}, stream=None, verify=None, cert=None
+            request_url, proxies={}, stream=True, verify=None, cert=None
         )
-        # Keep proxy and CA settings without allowing implicit .netrc lookups.
-        session.trust_env = False
+        # The adapter does not buffer redirect bodies or prepare .netrc credentials.
+        adapter = session.get_adapter(request_url)
         start = time.perf_counter()
         try:
-            response = session.get(
-                request_url, timeout=TIMEOUT, allow_redirects=False, **settings
-            )
+            response = adapter.send(request, timeout=TIMEOUT, **settings)
         except requests.exceptions.RequestException:
             raise
         except OSError as error:
@@ -470,32 +474,43 @@ def get_json(url, parse, *, params=None, on_response=None):
             raise ResponseError(
                 "TLS CA bundle is missing or invalid. Check the CA bundle configuration."
             ) from None
-        duration_ms = (time.perf_counter() - start) * 1000
-    if on_response is not None:
-        on_response(
-            response_metadata(
-                response.request.method,
-                response.status_code,
-                response.headers.get("Content-Type", ""),
-                duration_ms,
-                len(response.content),
-            )
-        )
-    response.raise_for_status()
-    if 300 <= response.status_code < 400:
-        raise ResponseError(f"Unexpected HTTP status {response.status_code}.")
-    data = response.json()
+
+        body = bytearray()
+        complete = False
+        with response:
+            try:
+                response.raise_for_status()
+                if 300 <= response.status_code < 400:
+                    raise ResponseError(f"Unexpected HTTP status {response.status_code}.")
+                encoding = response.headers.get("Content-Encoding", "identity")
+                if encoding.strip().lower() != "identity":
+                    raise ResponseError("PokéAPI response used unsupported content encoding.")
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if len(chunk) > POKEAPI_MAX_BODY_BYTES - len(body):
+                        raise ResponseError("PokéAPI response body exceeds the 2 MiB limit.")
+                    body.extend(chunk)
+                complete = True
+            finally:
+                if on_response is not None:
+                    on_response(
+                        response_metadata(
+                            request.method,
+                            response.status_code,
+                            response.headers.get("Content-Type", ""),
+                            (time.perf_counter() - start) * 1000,
+                            len(body) if complete else None,
+                        )
+                    )
+    data = json.loads(body)
     result = parse(data)
 
     temporary = None
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         # Replace the cache entry only after the new JSON is fully written.
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=cache_dir, delete=False
-        ) as file:
+        with tempfile.NamedTemporaryFile(dir=cache_dir, delete=False) as file:
             temporary = Path(file.name)
-            json.dump(data, file)
+            file.write(body)
         temporary.replace(cache_file)
     except OSError as error:
         report("[WARN]", f"Could not save the local cache: {error.strerror}", YELLOW)
@@ -592,7 +607,7 @@ def run_pokeapi(limit, offset, *, export_json=None, inspect_responses=False):
         message = f"PokéAPI returned HTTP {status}."
         if stage == "1/3" and status == 404:
             message += " Check the service status or try a smaller --offset."
-    except requests.exceptions.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         message = "PokéAPI returned invalid JSON."
     except requests.exceptions.ChunkedEncodingError:
         message = "PokéAPI response body was incomplete or malformed."
