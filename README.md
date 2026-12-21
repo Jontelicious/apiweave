@@ -7,6 +7,8 @@ API responses, local HTML, and website metadata. It sends individual public
 demo requests and demonstrates a live request chain by displaying a Pokémon's
 evolution family.
 
+![APIWeave v1.8.1 terminal banner](docs/banner.png)
+
 ## Features
 
 - PokéAPI evolution-chain workflow with response caching, metadata inspection,
@@ -1103,3 +1105,7 @@ at runtime. Use an isolated environment for installation.
   was being read or decoded, before JSON parsing.
 - **Cache warning:** Check that your cache directory is writable. APIWeave still
   displays the result if it can fetch the data.
+
+## License
+
+APIWeave is released under the [MIT License](LICENSE).
