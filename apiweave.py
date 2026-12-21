@@ -445,7 +445,9 @@ def get_json(url, parse, *, params=None, on_response=None):
     cached = None
     try:
         if time.time() - cache_file.stat().st_mtime < CACHE_SECONDS:
-            cached_body = read_local_bytes(cache_file, POKEAPI_MAX_BODY_BYTES, ResponseError)
+            cached_body = read_local_bytes(
+                cache_file, POKEAPI_MAX_BODY_BYTES, ResponseError
+            )
             if len(cached_body) <= POKEAPI_MAX_BODY_BYTES:
                 cached = (parse(json.loads(cached_body)), True)
     except (OSError, ValueError, RecursionError):
@@ -484,10 +486,14 @@ def get_json(url, parse, *, params=None, on_response=None):
                     raise ResponseError(f"Unexpected HTTP status {response.status_code}.")
                 encoding = response.headers.get("Content-Encoding", "identity")
                 if encoding.strip().lower() != "identity":
-                    raise ResponseError("PokéAPI response used unsupported content encoding.")
+                    raise ResponseError(
+                        "PokéAPI response used unsupported content encoding."
+                    )
                 for chunk in response.iter_content(chunk_size=64 * 1024):
                     if len(chunk) > POKEAPI_MAX_BODY_BYTES - len(body):
-                        raise ResponseError("PokéAPI response body exceeds the 2 MiB limit.")
+                        raise ResponseError(
+                            "PokéAPI response body exceeds the 2 MiB limit."
+                        )
                     body.extend(chunk)
                 complete = True
             finally:

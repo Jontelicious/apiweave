@@ -3481,6 +3481,31 @@ class ExistingModeTests(unittest.TestCase):
             self.assertTrue(send.call_args.kwargs["stream"])
             self.assertFalse((Path(directory) / "apiweave").exists())
 
+    def test_pokeapi_oversize_cache_falls_back_to_bounded_response(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"XDG_CACHE_HOME": directory}),
+            patch("apiweave.POKEAPI_MAX_BODY_BYTES", 8),
+            patch("apiweave.requests.Session") as session,
+        ):
+            cache_dir = Path(directory) / "apiweave"
+            cache_dir.mkdir()
+            digest = apiweave.hashlib.sha256(apiweave.SPECIES_LIST_URL.encode()).hexdigest()
+            cache_path = cache_dir / f"{digest}.json"
+            cache_path.write_bytes(b'{"x":123}')
+            response = requests.Response()
+            response.status_code = 200
+            response.raw = BytesIO(b'{"x":12}')
+            transport = session.return_value.__enter__.return_value
+            transport.merge_environment_settings.return_value = {"stream": True}
+            send = transport.get_adapter.return_value.send
+            send.return_value = response
+
+            result = apiweave.get_json(apiweave.SPECIES_LIST_URL, dict)
+            self.assertEqual(result, ({"x": 12}, False))
+            self.assertEqual(cache_path.read_bytes(), b'{"x":12}')
+            send.assert_called_once()
+
     def test_pokeapi_inspection_cache_and_export(self):
         species_url = "https://pokeapi.co/api/v2/pokemon-species/1/"
         chain_url = "https://pokeapi.co/api/v2/evolution-chain/1/"

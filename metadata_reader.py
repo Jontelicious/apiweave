@@ -3,7 +3,7 @@
 import base64
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from xml.etree import ElementTree
 from xml.parsers import expat
 
@@ -15,7 +15,6 @@ MAX_SITEMAP_BYTES = 1024 * 1024
 MAX_XML_DEPTH = 32
 MAX_XML_ELEMENTS = 20_000
 MIN_EXPAT = (2, 7, 2)
-UTC = timezone.utc  # Python 3.10 has no datetime.UTC.
 SITEMAP_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 PGP_MESSAGE = "-----BEGIN PGP SIGNED MESSAGE-----"
 PGP_SIGNATURE = "-----BEGIN PGP SIGNATURE-----"

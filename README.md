@@ -7,8 +7,8 @@ authorized HTTP and HTTPS endpoints with `--url`. It also inspects local API
 documentation, JSON, HTML, and website metadata, and demonstrates a live API
 request chain with PokéAPI.
 
-Development and release-candidate verification are complete for v1.9.0. GitHub
-publication and permanent Fedora installation are pending.
+[v1.9.0 is published on GitHub](https://github.com/Jontelicious/apiweave/releases/tag/v1.9.0).
+Permanent Fedora installation of that release remains pending.
 
 ![APIWeave v1.8.1 terminal banner](docs/banner.png)
 
@@ -339,11 +339,9 @@ completed PokéAPI request. Inspection sends no additional requests. It writes
 to stderr and can be combined with `--limit`, `--offset`, and `--export-json`.
 
 Duration is wall-clock time measured with a monotonic timer around the Requests
-call. It includes connection setup when needed, response headers, downloading,
-for the identity-encoded PokéAPI body. It excludes JSON parsing, cache writes, and display.
-Decoded body size counts the bytes after HTTP content decoding (for example,
-gzip decompression), before JSON parsing. It is not the network transfer size
-or the `Content-Length` header.
+request. It includes connection setup when needed, response headers, and body
+reads. It excludes JSON parsing, cache writes, and display. The displayed body
+size counts the identity-encoded response bytes read before JSON parsing.
 
 The status phrase comes from the standard HTTP status table. Media types appear
 without parameters; missing or invalid values are marked unavailable. Request
@@ -1133,8 +1131,8 @@ at runtime. Use an isolated environment for installation.
   static corrective review passed. All 160 valid baseline long-option spellings
   and prefixes were preserved. Ruff lint, Ruff formatting, and `git diff --check`
   passed. The offline wheel build, isolated installation, and installed-command
-  verification passed. GitHub publication and permanent Fedora installation
-  remain pending.
+  verification passed. The release was subsequently published on GitHub.
+  Permanent Fedora installation remains pending.
 - AgentVM: v1.8.1 verified on Fedora 44 with CPython 3.14.11:
   151 passing regression tests, zero failures, errors or skips.
   Ruff lint and format checks, isolated wheel build, wheel source identity,
