@@ -483,7 +483,9 @@ def get_json(url, parse, *, params=None, on_response=None):
             try:
                 response.raise_for_status()
                 if 300 <= response.status_code < 400:
-                    raise ResponseError(f"Unexpected HTTP status {response.status_code}.")
+                    raise ResponseError(
+                        f"Unexpected HTTP status {response.status_code}."
+                    )
                 encoding = response.headers.get("Content-Encoding", "identity")
                 if encoding.strip().lower() != "identity":
                     raise ResponseError(

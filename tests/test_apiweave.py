@@ -3490,7 +3490,9 @@ class ExistingModeTests(unittest.TestCase):
         ):
             cache_dir = Path(directory) / "apiweave"
             cache_dir.mkdir()
-            digest = apiweave.hashlib.sha256(apiweave.SPECIES_LIST_URL.encode()).hexdigest()
+            digest = apiweave.hashlib.sha256(
+                apiweave.SPECIES_LIST_URL.encode()
+            ).hexdigest()
             cache_path = cache_dir / f"{digest}.json"
             cache_path.write_bytes(b'{"x":123}')
             response = requests.Response()
