@@ -53,7 +53,7 @@ APIWeave does not retrieve the original school API flag.
 
 ## Setup on Linux
 
-You need Git and Python 3.10 or later with `venv` and pip. Installing dependencies,
+For this checkout, you need Git and Python 3.11.5 or later with `venv` and pip. Installing dependencies,
 fetching uncached PokéAPI data, and sending demo requests require internet access.
 If repository access is restricted, authenticate with GitHub before cloning.
 
@@ -1115,7 +1115,7 @@ ruff format --check .
 ```
 
 The direct runtime dependencies are declared in `requirements.txt`, with pinned
-Requests and Beautiful Soup versions and compatible urllib3 and Soup Sieve ranges.
+Requests and Beautiful Soup versions. The current source requires urllib3 2.8.0 or later within the 2.x series and Soup Sieve 3.0.2 or later below 5. These minimums follow upstream security fixes.
 Setuptools reads the same file for distribution metadata using its beta dynamic
 file directive. Keep it to PEP 508 requirements (and comments); if pip-only
 options or directives are needed for coursework, switch to static project
@@ -1185,8 +1185,9 @@ at runtime. Use an isolated environment for installation.
   AW160-F01 is closed; AW140-L01 is retained. Accepted evidence:
   `APIWeave-v160-Mint-JOuz0l.log`, SHA-256
   `778d16c88ab6ef1c6bf820d873240fbecd7df711cb45cad691197ce2a1e8d63e`.
-- Python 3.10 is the intended minimum. Compatibility with 3.10 and 3.11 has
-  not been verified for this release.
+- Current source requires Python 3.11.5 or later for the patched Soup Sieve line.
+  The release verification records above describe the versions and dependency
+  sets tested at the time. This minimum does not alter older release tags.
 
 ## Troubleshooting
 
