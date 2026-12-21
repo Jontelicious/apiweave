@@ -47,7 +47,7 @@ APIWeave does not retrieve the original school API flag.
 
 You need Git and Python 3.10 or later with `venv` and pip. Installing dependencies,
 fetching uncached PokéAPI data, and sending demo requests require internet access.
-To clone the private repository, you need access and must authenticate with GitHub.
+If repository access is restricted, authenticate with GitHub before cloning.
 
 ```bash
 git clone https://github.com/Jontelicious/apiweave.git
@@ -63,7 +63,7 @@ In a new shell, run `source .venv/bin/activate` again from the repository direct
 
 The setup above remains the coursework-compatible way to run `python apiweave.py`.
 To install the command, create and activate a virtual environment as above.
-From the verified private checkout, run this instead of installing `requirements.txt`:
+From the verified checkout, run this instead of installing `requirements.txt`:
 
 ```bash
 python -m pip install .
@@ -97,7 +97,7 @@ wheel. Run the examples there or copy the example files to your working director
 
 ### Upgrade or remove
 
-After updating and verifying the private checkout, run
+After updating and verifying the checkout, run
 `python -m pip install --upgrade .` in the installation environment, or repeat
 `python -m pip install -e .` for an editable installation. For a wheel install,
 pass the path to the new verified wheel to `python -m pip install --upgrade`.
@@ -1032,11 +1032,17 @@ at runtime. Use an isolated environment for installation.
 
 ## Python compatibility
 
-- AgentVM: v1.8.1 presentation-only patch candidate on Fedora 44 with CPython
-  3.14.11: corrected internal banner alignment and the Balanced Catppuccin
-  Mocha semantic colour scheme; focused and full regression suites pass with
-  zero failures or errors, and Ruff lint and format checks passed. No API
-  behaviour changed. Platform release verification is pending.
+- AgentVM: v1.8.1 verified on Fedora 44 with CPython 3.14.11:
+  151 passing regression tests, zero failures, errors or skips.
+  Ruff lint and format checks, isolated wheel build, wheel source identity,
+  temporary installation and installed-command verification passed.
+  This presentation-only patch corrects banner alignment and introduces
+  the Balanced Catppuccin Mocha semantic colour scheme.
+- Fedora desktop: v1.8.1 installed from the verified wheel using pipx
+  with CPython 3.15.2. Wheel integrity, dependency checks, version output,
+  coloured help and NO_COLOR rendering were verified. The full regression
+  suite was not rerun on this desktop runtime. Linux Mint v1.8.1
+  installation and verification remain pending.
 - AgentVM: v1.8.0 developer verification on Fedora 44 with CPython 3.14.10 and
   Expat 2.9.0: 143 passing regression tests, zero failures or errors, no skips;
   Ruff lint and format checks passed, and direct-script offline comparison was
