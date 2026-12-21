@@ -45,6 +45,7 @@ from openapi_reader import (
     MAX_REPORT_BYTES,
     OpenAPIError,
     bounded_join,
+    escaped_len,
     inspect_openapi,
     read_local_bytes,
 )
@@ -52,6 +53,7 @@ from response_snapshot import (
     MAX_SNAPSHOT_BYTES,
     SNAPSHOT_SCHEMA,
     TRUNCATION_NOTICE,
+    JsonBudgetError,
     SnapshotError,
     check_depth,
     decode_json,
@@ -76,6 +78,11 @@ REQUEST_OPERATIONS = {
 REQUEST_TIMEOUT = 10
 MAX_INFORMATIONAL_RESPONSES = 8
 REQUEST_MAX_BODY_BYTES = 64 * 1024
+MIB = 1024 * 1024
+DEFAULT_MAX_RESPONSE_MIB = 1
+MAX_RESPONSE_MIB = 16
+URL_MAX_CHUNK_METADATA_BYTES = 64 * 1024
+URL_MAX_RAW_DISPLAY_BYTES = 64 * 1024
 REQUEST_MAX_JSON_BYTES = MAX_SNAPSHOT_BYTES
 REQUEST_MAX_POST_BYTES = 4096
 REQUEST_MAX_PARAMS = 8
@@ -114,6 +121,7 @@ URL_ONLY_OPTIONS = {
     "header_env",
     "json_file",
     "timeout",
+    "max_response_size",
     "ca_bundle",
     "show_body",
 }
@@ -142,7 +150,7 @@ RESERVED_REQUEST_HEADERS = {
     "upgrade",
 }
 
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -823,10 +831,10 @@ def read_request_body(response):
     if status == HTTPStatus.PARTIAL_CONTENT:
         raise ResponseError("Response body was incomplete (HTTP 206).")
 
-    return read_bounded_body(response)
+    return read_bounded_body(response, REQUEST_MAX_BODY_BYTES)
 
 
-def read_bounded_body(response, *, check_declared_size=False):
+def read_bounded_body(response, max_body_bytes, *, check_declared_size=False):
     encoding = response.getheader("Content-Encoding", "identity").strip().lower()
     if encoding != "identity":
         raise ResponseError("Response used unsupported content encoding.")
@@ -848,21 +856,26 @@ def read_bounded_body(response, *, check_declared_size=False):
     ):
         raise ResponseError("Response body had an invalid Content-Length.")
 
+    limit = (
+        f"{max_body_bytes // MIB} MiB"
+        if max_body_bytes >= MIB
+        else f"{max_body_bytes // 1024} KiB"
+    )
     if (
         check_declared_size
         and expected_size is not None
-        and expected_size > REQUEST_MAX_BODY_BYTES
+        and expected_size > max_body_bytes
     ):
-        raise ResponseError("Response body exceeds the 64 KiB limit.")
+        raise ResponseError(f"Response body exceeds the {limit} limit.")
 
     # A fixed buffer also bounds reads when transfer framing is malformed.
-    buffer = bytearray(REQUEST_MAX_BODY_BYTES + 1)
+    buffer = bytearray(max_body_bytes + 1)
     try:
         size = response.readinto(buffer)
     except (HTTPException, ConnectionError):
         raise ResponseError("Response body was incomplete or malformed.") from None
-    if size > REQUEST_MAX_BODY_BYTES:
-        raise ResponseError("Response body exceeds the 64 KiB limit.")
+    if size > max_body_bytes:
+        raise ResponseError(f"Response body exceeds the {limit} limit.")
     if expected_size is not None and size != expected_size:
         raise ResponseError("Response body was incomplete.")
     return buffer[:size]
@@ -872,7 +885,53 @@ def reject_json_constant(value):
     raise ValueError(f"Non-standard JSON numeric constant: {value}.")
 
 
+def formatted_size(value, limit):
+    """Count indented ASCII JSON bytes without rendering, or None if over budget."""
+    remaining = limit
+    # Keep one iterator per open container, rather than queueing its children.
+    stack = [iter(((None, value),))]
+    while stack:
+        entry = next(stack[-1], None)
+        if entry is None:
+            stack.pop()
+            continue
+        key, value = entry
+        if isinstance(key, str):
+            size = escaped_len(key, remaining)
+            if size is None:
+                return None
+            remaining -= size
+        if isinstance(value, (dict, list)):
+            depth = len(stack) - 1
+            remaining -= 2  # Braces or brackets.
+            if value:
+                is_object = isinstance(value, dict)
+                # Each child has indentation and two separator bytes
+                # (comma/newline, or the opening and closing newlines).
+                # Object members also have a colon and space.
+                remaining -= len(value) * (2 * (depth + 1) + (4 if is_object else 2))
+                remaining -= 2 * depth  # Closing indentation.
+                stack.append(iter(value.items()) if is_object else enumerate(value))
+        elif isinstance(value, str):
+            size = escaped_len(value, remaining)
+            if size is None:
+                return None
+            remaining -= size
+        elif value is False:
+            remaining -= 5
+        elif value is True or value is None:
+            remaining -= 4
+        else:
+            remaining -= len(repr(value))  # JSON's finite integer/float spelling.
+        if remaining < 0:
+            return None
+    return limit - remaining
+
+
 def format_bounded_json(data):
+    # Reject before rendering so a single oversized string is never escaped.
+    if formatted_size(data, REQUEST_MAX_JSON_BYTES - 1) is None:
+        return None
     encoder = json.JSONEncoder(indent=2, ensure_ascii=True, allow_nan=False)
     with StringIO() as output:
         for part in encoder.iterencode(data):
@@ -1258,8 +1317,12 @@ def display_url_body(body, media_type, show_body):
         try:
             data = decode_json(body)
             check_depth(data)
+        except JsonBudgetError:
+            raise ResponseError(
+                "Response JSON exceeds the structural complexity budget."
+            ) from None
         except (ValueError, RecursionError):
-            if show_body:
+            if show_body and len(body) <= URL_MAX_RAW_DISPLAY_BYTES:
                 print(
                     json.dumps(
                         body.decode("utf-8", errors="replace"), ensure_ascii=True
@@ -1269,7 +1332,12 @@ def display_url_body(body, media_type, show_body):
                 "Response contained invalid or unsupported JSON."
             ) from None
         if show_body:
-            output = format_bounded_json(data)
+            try:
+                output = format_bounded_json(data)
+            except RecursionError:
+                raise ResponseError(
+                    "Response JSON is too deeply nested to render."
+                ) from None
             if output is None:
                 raise ResponseError("Formatted JSON exceeds the 512 KiB limit.")
         else:
@@ -1281,6 +1349,8 @@ def display_url_body(body, media_type, show_body):
             )
         print(output)
     elif show_body:
+        if len(body) > URL_MAX_RAW_DISPLAY_BYTES:
+            raise ResponseError("Raw body display exceeds the 64 KiB limit.")
         if media_type.startswith("text/"):
             print(json.dumps(body.decode("utf-8", errors="replace"), ensure_ascii=True))
         else:
@@ -1288,7 +1358,16 @@ def display_url_body(body, media_type, show_body):
 
 
 def run_url_request(
-    target, path, *, method, headers, body, timeout, ca_bundle, show_body
+    target,
+    path,
+    *,
+    method,
+    headers,
+    body,
+    timeout,
+    ca_bundle,
+    show_body,
+    max_response_bytes,
 ):
     if target.scheme == "https":
         try:
@@ -1311,7 +1390,7 @@ def run_url_request(
             connect(target.hostname, target.port, timeout=timeout)
         ) as connection:
             connection.response_class = partial(
-                RequestResponse, chunk_metadata_limit=REQUEST_MAX_BODY_BYTES
+                RequestResponse, chunk_metadata_limit=URL_MAX_CHUNK_METADATA_BYTES
             )
             connection.request(method, path, body=body, headers=headers)
             with connection.getresponse() as response:
@@ -1323,7 +1402,7 @@ def run_url_request(
                         response_body = b""
                     else:
                         response_body = read_bounded_body(
-                            response, check_declared_size=True
+                            response, max_response_bytes, check_declared_size=True
                         )
                 finally:
                     metadata = response_metadata(
@@ -1367,7 +1446,14 @@ def run_url_mode(parser, args):
         or args.get("show_body", 0) > 1
         or any(
             len(args.get(name, ())) > 1
-            for name in ("method", "json", "json_file", "timeout", "ca_bundle")
+            for name in (
+                "method",
+                "json",
+                "json_file",
+                "timeout",
+                "max_response_size",
+                "ca_bundle",
+            )
         )
     ):
         parser.usage_error(
@@ -1377,6 +1463,11 @@ def run_url_mode(parser, args):
     timeout = args.get("timeout", (REQUEST_TIMEOUT,))[0]
     if not 0.1 <= timeout <= 60:
         parser.usage_error("--timeout must be between 0.1 and 60 seconds")
+    max_response_mib = args.get("max_response_size", (DEFAULT_MAX_RESPONSE_MIB,))[0]
+    if not 1 <= max_response_mib <= MAX_RESPONSE_MIB:
+        parser.usage_error(
+            f"--max-response-size must be between 1 and {MAX_RESPONSE_MIB} MiB"
+        )
     inline = args.get("json", (None,))[0]
     filename = args.get("json_file", (None,))[0]
     if inline is not None and filename is not None:
@@ -1409,6 +1500,7 @@ def run_url_mode(parser, args):
         timeout=timeout,
         ca_bundle=ca_bundle,
         show_body=bool(args.get("show_body")),
+        max_response_bytes=max_response_mib * MIB,
     )
 
 
@@ -1724,6 +1816,14 @@ def main(argv=None):
         metavar="PATH",
         default=argparse.SUPPRESS,
         help="Use a CA bundle or certificate directory for verified HTTPS",
+    )
+    url_group.add_argument(
+        "--max-response-size",
+        action="append",
+        type=int,
+        metavar="N",
+        default=argparse.SUPPRESS,
+        help=f"Response body limit in MiB, 1-{MAX_RESPONSE_MIB} (default: {DEFAULT_MAX_RESPONSE_MIB}; once, with --url only)",
     )
     url_group.add_argument(
         "--show-body",

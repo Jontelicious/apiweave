@@ -16,6 +16,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 
 import apiweave
+import response_snapshot
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
@@ -36,7 +37,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
         payload = b'{"value":"fixture-body-value"}'
         status, content_type, headers = 200, "application/json", {}
         if target.path == "/head":
-            headers["Content-Length"] = str(2 * apiweave.REQUEST_MAX_BODY_BYTES)
+            headers["Content-Length"] = str(32 * 1024 * 1024)
         elif target.path == "/no-content":
             status, payload = 204, b""
         elif target.path == "/empty":
@@ -48,13 +49,6 @@ class FixtureHandler(BaseHTTPRequestHandler):
             headers["Location"] = self.server.redirect_to
         elif target.path == "/late":
             headers["Content-Length"] = "2"
-        elif target.path == "/at-limit":
-            payload = b" " * (apiweave.REQUEST_MAX_BODY_BYTES - len(payload)) + payload
-        elif target.path == "/oversize":
-            content_type = "text/plain"
-            body = b"x" * (apiweave.REQUEST_MAX_BODY_BYTES + 1)
-            payload = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n"
-            headers["Transfer-Encoding"] = "chunked"
         elif target.path == "/trailers":
             payload = b"2\r\n{}\r\n0\r\n" + b"X-Fixture: " + b"x" * 64000 + b"\r\n"
             payload += b"X-Fixture: " + b"x" * 2000 + b"\r\n\r\n"
@@ -244,7 +238,9 @@ class URLRequestTests(unittest.TestCase):
             ):
                 with self.subTest(value=value):
                     server.raw_responses["/"] = head + value + chunked
-                    code, stdout, stderr = run_cli("--url", url)
+                    code, stdout, stderr = run_cli(
+                        "--url", url, "--max-response-size", "4"
+                    )
                     if error:
                         self.assertEqual((code, stdout), (1, ""))
                         self.assertIn(
@@ -322,7 +318,15 @@ class URLRequestTests(unittest.TestCase):
             ):
                 with self.subTest(method=method):
                     count = len(server.requests)
-                    result = run_cli("--url", url, "--method", method, *options)
+                    result = run_cli(
+                        "--url",
+                        url,
+                        "--method",
+                        method,
+                        "--max-response-size",
+                        "4",
+                        *options,
+                    )
                     self.assertEqual(result[0], 0, result[2])
                     self.assertEqual(len(server.requests), count + 1)
                     sent_method, target, headers, body = server.requests[count]
@@ -380,26 +384,241 @@ class URLRequestTests(unittest.TestCase):
                 ["/head", "/no-content", "/empty", "/missing", "/redirect"],
             )
 
-    def test_timeout_and_response_bounds(self):
+    def test_exact_and_oversized_response_bodies(self):
+        prefix = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"Connection: close\r\n"
+        )
+        # Spy on decoded body reads. HTTP framing and BufferedReader's socket
+        # read-ahead happen underneath these application calls.
+        real_readinto = apiweave.HTTPResponse.readinto
+
+        def read_spy(response, buffer):
+            requested = len(buffer)
+            result = real_readinto(response, buffer)
+            reads.append((requested, result))
+            return result
+
+        def unexpected_read(*_args, **_kwargs):
+            self.fail("Unexpected response body read method")
+
+        with loopback_server() as (server, url):
+            for framing, mib, options in (
+                ("length", 1, ()),
+                ("chunked", 1, ()),
+                ("close", 1, ()),
+                ("length", 1, ("--max-response-size", "1")),
+                ("chunked", 4, ("--max-response-size", "4")),
+                ("close", 16, ("--max-response-size", "16")),
+            ):
+                extras = (0, 1) if framing == "length" else (0, 1, 4096)
+                for extra in extras:
+                    with self.subTest(framing=framing, options=options, extra=extra):
+                        limit = mib * 1024 * 1024
+                        size = limit + extra
+                        if framing == "length":
+                            wire = prefix + f"Content-Length: {size}\r\n\r\n".encode(
+                                "ascii"
+                            )
+                            # An oversized declaration must fail even without data.
+                            if not extra:
+                                wire += b"x" * size
+                        elif framing == "chunked":
+                            wire = (
+                                prefix
+                                + b"Transfer-Encoding: chunked\r\n\r\n"
+                                + f"{limit - 1:x}\r\n".encode("ascii")
+                                + b"x" * (limit - 1)
+                                + f"\r\n{extra + 1:x}\r\n".encode("ascii")
+                                + b"x" * (extra + 1)
+                                + b"\r\n0\r\n\r\n"
+                            )
+                        else:
+                            wire = prefix + b"\r\n" + b"x" * size
+                        server.raw_responses["/"] = wire
+                        reads = []
+                        with patch.multiple(
+                            apiweave.HTTPResponse,
+                            readinto=read_spy,
+                            read=unexpected_read,
+                            read1=unexpected_read,
+                            readinto1=unexpected_read,
+                            readline=unexpected_read,
+                            readlines=unexpected_read,
+                            peek=unexpected_read,
+                        ):
+                            code, stdout, stderr = run_cli("--url", url, *options)
+                        self.assertEqual((code, stdout), (int(extra > 0), ""), stderr)
+                        self.assertIn("200 OK", stderr)
+                        if extra:
+                            expected = (
+                                [] if framing == "length" else [(limit + 1, limit + 1)]
+                            )
+                            self.assertEqual(reads, expected)
+                            self.assertIn(
+                                f"Response body exceeds the {mib} MiB limit.", stderr
+                            )
+                            self.assertIn("body size unavailable", stderr)
+                        else:
+                            self.assertEqual(reads, [(limit + 1, limit)])
+                            self.assertIn(f"{size} B decoded", stderr)
+
+    def test_json_decoding_budget_on_responses(self):
+        prefix = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        wide = b"[" + b"0," * 149999 + b"0]"
+        deep = b"[" * 600 + b"0" + b"]" * 600
+        escaped = b'{"a\\"{}[]:": "brace\\"{}[]:"}'
+        big_string = b'["' + b"x" * (2 * 1024 * 1024) + b'"]'
+        with loopback_server() as (server, url):
+            for body, options, status, marker in (
+                (wide, (), 0, "Root: array (150000 items)"),
+                (escaped, (), 0, json.dumps('/a"{}[]:')),
+                (
+                    big_string,
+                    ("--max-response-size", "4"),
+                    0,
+                    "Root: array (1 items)",
+                ),
+                (deep, (), 1, "Response contained invalid or unsupported JSON."),
+            ):
+                with self.subTest(size=len(body)):
+                    server.raw_responses["/"] = prefix + body
+                    code, stdout, stderr = run_cli("--url", url, *options)
+                    self.assertEqual(code, status, stderr)
+                    if status:
+                        self.assertEqual(stdout, "")
+                        self.assertIn(marker, stderr)
+                    else:
+                        self.assertIn(marker, stdout)
+            with patch.object(response_snapshot, "MAX_JSON_UNITS", 3):
+                server.raw_responses["/"] = prefix + escaped
+                code, stdout, stderr = run_cli("--url", url)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(
+                    "Response JSON exceeds the structural complexity budget.", stderr
+                )
+            with patch.object(response_snapshot, "MAX_JSON_UNITS", 16):
+                server.raw_responses["/"] = prefix + wide
+                code, stdout, stderr = run_cli("--url", url)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(
+                    "Response JSON exceeds the structural complexity budget.", stderr
+                )
+
+    def test_show_body_renders_deep_json_and_handles_encoder_recursion_error(self):
+        prefix = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        with loopback_server() as (server, url):
+            for depth in (505, 511):
+                with self.subTest(depth=depth):
+                    body = b"[" * depth + b"0" + b"]" * depth
+                    server.raw_responses["/"] = prefix + body
+                    code, stdout, stderr = run_cli("--url", url, "--show-body")
+                    self.assertEqual(code, 0, stderr)
+                    self.assertEqual(
+                        stdout, json.dumps(json.loads(body), indent=2) + "\n"
+                    )
+                    if depth == 511:
+                        self.assertEqual(len(stdout), 512 * 1024)
+            with patch.object(
+                apiweave.json.JSONEncoder, "iterencode", side_effect=RecursionError
+            ):
+                code, stdout, stderr = run_cli("--url", url, "--show-body")
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("Response JSON is too deeply nested to render.", stderr)
+            server.raw_responses["/"] = prefix + b"[" * 512 + b"0" + b"]" * 512
+            code, stdout, stderr = run_cli("--url", url, "--show-body")
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("Formatted JSON exceeds the 512 KiB limit.", stderr)
+
+    def test_invalid_length_and_truncated_chunked_bodies(self):
+        prefix = b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+        with loopback_server() as (server, url):
+            for wire, error in (
+                (b"Content-Length: -2\r\n\r\n{}", "invalid Content-Length"),
+                (
+                    b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+                    "invalid Content-Length",
+                ),
+                (
+                    b"Transfer-Encoding: chunked\r\n\r\n3\r\n{}",
+                    "incomplete or malformed",
+                ),
+                (
+                    b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n",
+                    "incomplete or malformed",
+                ),
+            ):
+                with self.subTest(wire=wire):
+                    server.raw_responses["/"] = prefix + wire
+                    code, stdout, stderr = run_cli(
+                        "--url", url, "--max-response-size", "4"
+                    )
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn(error, stderr)
+                    self.assertIn("body size unavailable", stderr)
+
+    def test_timeout_and_independent_chunk_metadata_limit(self):
         with loopback_server() as (_, url):
-            code, stdout, stderr = run_cli("--url", url + "/at-limit")
-            self.assertEqual(code, 0)
-            self.assertIn("Root: object", stdout)
-            self.assertIn("65536 B decoded", stderr)
+            options = ("--timeout", "0.5", "--max-response-size", "16")
             for path, error in (
-                ("/oversize", "Response body exceeds the 64 KiB limit"),
                 ("/trailers", "Response chunk metadata exceeds the 64 KiB limit"),
                 ("/short", "Response body was incomplete"),
                 ("/broken-json", "Response contained invalid or unsupported JSON"),
                 ("/late", "HTTP request timed out"),
             ):
                 with self.subTest(path=path):
-                    code, stdout, stderr = run_cli(
-                        "--url", url + path, "--timeout", "0.5"
-                    )
+                    code, stdout, stderr = run_cli("--url", url + path, *options)
                     self.assertEqual((code, stdout), (1, ""))
                     self.assertIn("200 OK", stderr)
                     self.assertIn(error, stderr)
+
+    def test_response_display_limits_are_independent(self):
+        prefix = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "
+        large_json = b'{"value":"' + b"x" * (1024 * 1024) + b'"}'
+        array = b"[" + b"0," * 20000 + b"0]"
+        too_deep = b"[" * 513 + b"null" + b"]" * 513
+        large_raw = b"x" * (64 * 1024 + 1)
+        json_type = b"application/json"
+        show = ("--show-body",)
+        invalid_json = "invalid or unsupported JSON"
+        raw_limit = "Raw body display exceeds the 64 KiB limit."
+        with loopback_server() as (server, url):
+            for body, media_type, options, output, error in (
+                (large_json, json_type, (), "Root: object", None),
+                (
+                    large_json,
+                    json_type,
+                    show,
+                    "",
+                    "Formatted JSON exceeds the 512 KiB limit.",
+                ),
+                (array, json_type, (), "Report truncated at 256 KiB", None),
+                (too_deep, json_type, (), "", invalid_json),
+                (large_raw, json_type, show, "", invalid_json),
+                (large_raw, b"text/plain", show, "", raw_limit),
+                (large_raw, b"application/octet-stream", show, "", raw_limit),
+            ):
+                with self.subTest(
+                    size=len(body), media_type=media_type, options=options
+                ):
+                    server.raw_responses["/"] = prefix + media_type + b"\r\n\r\n" + body
+                    code, stdout, stderr = run_cli(
+                        "--url", url, "--max-response-size", "4", *options
+                    )
+                    self.assertIn(f"{len(body)} B decoded", stderr)
+                    if error:
+                        self.assertEqual((code, stdout), (1, ""))
+                        self.assertIn(error, stderr)
+                    else:
+                        self.assertEqual(code, 0, stderr)
+                        self.assertIn(output, stdout)
+                        self.assertLessEqual(len(stdout.encode("utf-8")), 256 * 1024)
 
     def test_terminal_safe_structure_and_body(self):
         with loopback_server() as (_, url), patch.dict(os.environ, {"NO_COLOR": "1"}):
@@ -433,6 +652,7 @@ class URLRequestTests(unittest.TestCase):
             TemporaryDirectory() as directory,
             patch("apiweave.HTTPConnection") as cleartext,
             patch("apiweave.HTTPSConnection") as tls,
+            patch("apiweave.run_pokeapi") as pokeapi,
             patch.dict(os.environ, {"FIXTURE_TOKEN": "fixture-secret\r\n"}, clear=True),
         ):
             file = Path(directory) / "body.json"
@@ -455,6 +675,16 @@ class URLRequestTests(unittest.TestCase):
                 http + ("--param", "=fixture-secret"),
                 http + ("--timeout", "nan"),
                 http + ("--timeout", "61"),
+                http + ("--max-response-size",),
+                http + ("--max-response-size", "fixture-secret"),
+                http + ("--max-response-size", "1.5"),
+                http + ("--max-response-size", "0"),
+                http + ("--max-response-size", "-1"),
+                http + ("--max-response-size", "17"),
+                http + ("--max-response-size", "1", "--max-response-size=4"),
+                ("--max-response-size", "4"),
+                ("--request", "postman-echo", "--max-response-size", "4"),
+                ("--read-json", "missing.json", "--max-response-size", "4"),
                 http + ("--header", "Authorization: fixture-secret"),
                 http + ("--header-env", "X-Lab=FIXTURE_TOKEN"),
                 http + ("--header", "Host: fixture-secret"),
@@ -484,6 +714,7 @@ class URLRequestTests(unittest.TestCase):
                     self.assertNotIn("fixture-secret", stderr)
             cleartext.assert_not_called()
             tls.assert_not_called()
+            pokeapi.assert_not_called()
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CLI is unavailable")
     def test_https_ca_and_explicit_authentication(self):
@@ -592,8 +823,9 @@ class URLRequestTests(unittest.TestCase):
                 self.assertEqual(server.requests, [])
                 self.assertEqual(run_cli("--url", url, *ca)[0], 0)
                 self.assertNotIn("Authorization", server.requests[0][2])
+                auth = ("--header-env", "Authorization=FIXTURE_AUTH")
                 code, stdout, stderr = run_cli(
-                    "--url", url, *ca, "--header-env", "Authorization=FIXTURE_AUTH"
+                    "--url", url, *ca, *auth, "--max-response-size", "4"
                 )
                 self.assertEqual(code, 0, stderr)
                 self.assertEqual(

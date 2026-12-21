@@ -49,13 +49,33 @@ def text(value, field):
     return safe[:160] + "..." if len(value) > 160 or len(safe) > 160 else safe
 
 
+def escaped_len(text, limit):
+    """Return the exact quoted ASCII JSON length, or None if over budget."""
+    size = len(text) + 2
+    if size > limit:
+        return None
+    for char in text:
+        code = ord(char)
+        if char in '"\\\b\t\n\f\r':
+            size += 1
+        elif code < 0x20 or code >= 0x7F:
+            # ensure_ascii uses two \uXXXX escapes above the BMP.
+            size += 11 if code > 0xFFFF else 5
+        if size > limit:
+            return None
+    return size
+
+
 def bounded_join(
     values, separator, limit=MAX_DETAIL_BYTES, notice="... (details truncated)"
 ):
     parts = []
     remaining = limit - len(notice) - len(separator)
     for value in values:
-        size = len(value.encode("utf-8")) + len(separator)
+        if value.isascii():
+            size = len(value) + len(separator)
+        else:
+            size = len(value.encode("utf-8")) + len(separator)
         if size > remaining:
             parts.append(notice)
             break

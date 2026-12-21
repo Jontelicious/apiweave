@@ -5,7 +5,12 @@ import math
 import re
 from itertools import chain
 
-from openapi_reader import MAX_REPORT_BYTES, bounded_join, read_local_bytes
+from openapi_reader import (
+    MAX_REPORT_BYTES,
+    bounded_join,
+    escaped_len,
+    read_local_bytes,
+)
 
 SNAPSHOT_SCHEMA = "apiweave-response-v1"
 MAX_SNAPSHOT_BYTES = 512 * 1024
@@ -33,6 +38,17 @@ JSON_TYPES = {
 
 class SnapshotError(ValueError):
     """Local JSON could not be read, validated or navigated."""
+
+
+class JsonBudgetError(SnapshotError):
+    """JSON exceeds the structural complexity budget."""
+
+
+# The lexical scanner caps token complexity before JSON objects are created.
+# The budget exceeds the worst-case token count of a valid 512 KiB offline file.
+# Input-size limits bound the encoded bytes. Decoded Python strings and objects
+# can occupy more memory than those bytes.
+MAX_JSON_UNITS = 1_000_000
 
 
 def unique_object(pairs):
@@ -93,8 +109,42 @@ def validate_metadata(metadata):
         raise SnapshotError("Invalid HTTP response metadata.")
 
 
+def check_json_budget(data):
+    remaining = MAX_JSON_UNITS
+    in_string = escaped = in_scalar = False
+    # Track only lexical state. Each byte is visited once, with no token copies,
+    # even if a string contains many escaped quotes and never terminates.
+    for byte in data:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == ord("\\"):
+                escaped = True
+            elif byte == ord('"'):
+                in_string = False
+            continue
+        if byte in b" \t\r\n]}":
+            in_scalar = False
+            continue
+        if byte == ord('"'):
+            in_string = True
+            in_scalar = False
+        elif byte in b"{[:,":  # Container starts and separators count separately.
+            in_scalar = False
+        elif in_scalar:
+            continue
+        else:
+            # Unquoted scalars run to a delimiter, including signs, decimal
+            # points and exponents. The decoder validates the token's syntax.
+            in_scalar = True
+        remaining -= 1
+        if remaining < 0:
+            raise JsonBudgetError("JSON exceeds the structural complexity budget.")
+
+
 def decode_json(data):
-    """Decode strict UTF-8 JSON without imposing snapshot envelope rules."""
+    """Decode strict UTF-8 JSON within the independent structural budget."""
+    check_json_budget(data)
     return json.loads(
         data.decode("utf-8"),
         object_pairs_hook=unique_object,
@@ -156,11 +206,6 @@ def load_snapshot(path):
     return snapshot
 
 
-def pointer(path):
-    parts = (str(part).replace("~", "~0").replace("/", "~1") for part in path)
-    return json.dumps("".join(f"/{part}" for part in parts), ensure_ascii=True)
-
-
 def parse_pointer(text):
     """Parse RFC 6901 string notation; an explicit empty string selects root."""
     if text == "":
@@ -193,16 +238,52 @@ def resolve_pointer(value, path):
     return value
 
 
+def bounded_pointer(path, limit):
+    """Build the display pointer within limit bytes, or None when it cannot fit."""
+    if limit < 2:
+        return None
+    fragments = []
+    remaining = limit - 2
+    for part in path:
+        token = str(part)
+        if len(token) + 1 > remaining:
+            return None
+        # RFC 6901 replacements each add one ASCII byte. Reserve a slash for
+        # this segment; escaped_len includes two quotes we only need once.
+        extra = token.count("~") + token.count("/")
+        size = escaped_len(token, remaining + 1 - extra)
+        if size is None:
+            return None
+        remaining -= size + extra - 1
+        expanded = token.replace("~", "~0").replace("/", "~1")
+        fragments.append("/" + json.dumps(expanded, ensure_ascii=True)[1:-1])
+    return '"' + "".join(fragments) + '"'
+
+
+# A report line can never exceed the whole report budget, so paths beyond this
+# bound are dropped here instead of building an oversized escaped string.
+_LINE_SLACK = 64
+
+
 def describe_structure(value, path=(), depth=2, level=0):
     """Yield types and sizes only, with depth measured from the selected root."""
     if level == 0:
-        yield f"Selected path: {pointer(path)}"
+        selected = bounded_pointer(path, MAX_REPORT_BYTES - 1 - len("Selected path: "))
+        if selected is None:
+            yield TRUNCATION_NOTICE
+            return
+        yield f"Selected path: {selected}"
     kind = JSON_TYPES[type(value)]
     size = ""
     if kind in ("object", "array"):
         unit = "fields" if kind == "object" else "items"
         size = f" ({len(value)} {unit})"
-    label = "Root" if level == 0 else pointer(path)
+    label = (
+        "Root" if level == 0 else bounded_pointer(path, MAX_REPORT_BYTES - _LINE_SLACK)
+    )
+    if label is None:
+        yield TRUNCATION_NOTICE
+        return
     yield f"{'  ' * level}{label}: {kind}{size}"
     if kind not in ("object", "array") or not value:
         return
@@ -234,7 +315,11 @@ def describe_response(value):
     if kind == "object":
         yield f"Root: object ({len(value)} fields)"
         for key in sorted(value):
-            yield f"  {pointer((key,))}: {JSON_TYPES[type(value[key])]}"
+            child = bounded_pointer((key,), MAX_REPORT_BYTES - _LINE_SLACK)
+            if child is None:
+                yield TRUNCATION_NOTICE
+                return
+            yield f"  {child}: {JSON_TYPES[type(value[key])]}"
     elif kind == "array":
         yield f"Root: array ({len(value)} items)"
     else:
@@ -245,38 +330,63 @@ def changes(before, after, path=()):
     old_kind = JSON_TYPES[type(before)]
     new_kind = JSON_TYPES[type(after)]
     if old_kind != new_kind:
-        yield f"Changed {pointer(path)}: {old_kind} to {new_kind}"
+        line = bounded_pointer(path, MAX_REPORT_BYTES - _LINE_SLACK)
+        if line is None:
+            yield TRUNCATION_NOTICE
+            return
+        yield f"Changed {line}: {old_kind} to {new_kind}"
     elif old_kind == "object":
         for key in sorted(before.keys() | after.keys()):
             child = (*path, key)
-            if key not in before:
-                yield f"Added {pointer(child)} ({JSON_TYPES[type(after[key])]})"
-            elif key not in after:
-                yield f"Removed {pointer(child)} ({JSON_TYPES[type(before[key])]})"
-            else:
+            if key in before and key in after:
                 yield from changes(before[key], after[key], child)
+                continue
+            label = bounded_pointer(child, MAX_REPORT_BYTES - _LINE_SLACK)
+            if label is None:
+                yield TRUNCATION_NOTICE
+                return
+            if key not in before:
+                yield f"Added {label} ({JSON_TYPES[type(after[key])]})"
+            else:
+                yield f"Removed {label} ({JSON_TYPES[type(before[key])]})"
     elif old_kind == "array":
         for index, (old, new) in enumerate(zip(before, after)):
             yield from changes(old, new, (*path, index))
         for index in range(len(after), len(before)):
-            yield f"Removed {pointer((*path, index))} ({JSON_TYPES[type(before[index])]})"
+            label = bounded_pointer((*path, index), MAX_REPORT_BYTES - _LINE_SLACK)
+            if label is None:
+                yield TRUNCATION_NOTICE
+                return
+            yield f"Removed {label} ({JSON_TYPES[type(before[index])]})"
         for index in range(len(before), len(after)):
-            yield f"Added {pointer((*path, index))} ({JSON_TYPES[type(after[index])]})"
+            label = bounded_pointer((*path, index), MAX_REPORT_BYTES - _LINE_SLACK)
+            if label is None:
+                yield TRUNCATION_NOTICE
+                return
+            yield f"Added {label} ({JSON_TYPES[type(after[index])]})"
     elif before != after:
-        yield f"Changed {pointer(path)} ({old_kind})"
+        line = bounded_pointer(path, MAX_REPORT_BYTES - _LINE_SLACK)
+        if line is None:
+            yield TRUNCATION_NOTICE
+            return
+        yield f"Changed {line} ({old_kind})"
 
 
 def json_comparison_report(before, after, path=()):
     """Resolve both selections before rendering a byte-limited comparison report."""
     selected_before = resolve_pointer(before, path)
     selected_after = resolve_pointer(after, path)
+    heading = "OFFLINE JSON COMPARISON"
+    selected = bounded_pointer(path, MAX_REPORT_BYTES - 1 - len("Selected path: "))
+    if selected is None:
+        return f"{heading}\n{TRUNCATION_NOTICE}"
     differences = changes(selected_before, selected_after, path)
     first = next(differences, "No differences.")
     return bounded_join(
         chain(
             (
-                "OFFLINE JSON COMPARISON",
-                f"Selected path: {pointer(path)}",
+                heading,
+                f"Selected path: {selected}",
                 "JSON changes:",
                 first,
             ),

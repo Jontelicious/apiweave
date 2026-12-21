@@ -22,6 +22,7 @@ from bs4 import ParserRejectedMarkup
 import apiweave
 import html_reader
 import response_snapshot
+from openapi_reader import bounded_join, escaped_len
 
 
 class Terminal(StringIO):
@@ -972,10 +973,10 @@ class BannerPresentationTests(unittest.TestCase):
         with patch.object(apiweave, "VERSION", "9.9.9"):
             rebuilt = "".join(text for text, _colour in apiweave._banner_segments())
         self.assertIn("APIWeave v9.9.9", rebuilt)
-        self.assertEqual(apiweave.VERSION, "1.9.0")
-        self.assertIn("APIWeave v1.9.0", apiweave.BANNER)
+        self.assertEqual(apiweave.VERSION, "1.9.1")
+        self.assertIn("APIWeave v1.9.1", apiweave.BANNER)
         self.assertNotIn("1.8.1", apiweave.BANNER)
-        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.9.0\n", ""))
+        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.9.1\n", ""))
 
     def test_readme_banner_example_matches_banner(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
@@ -984,6 +985,215 @@ class BannerPresentationTests(unittest.TestCase):
         blocks = re.findall(r"```text\n(.*?)```", readme, re.DOTALL)
         example = next(block for block in blocks if "APIWeave v" in block)
         self.assertEqual("\n".join(example.splitlines()[:9]), apiweave.BANNER)
+
+
+class JsonResourceBudgetTests(unittest.TestCase):
+    """Independent decoding budget and bounded rendering."""
+
+    def test_decode_budget_rejects_before_materialization(self):
+        wide = b"[" + b"0," * 40 + b"0]"  # 41 elements, one unit each plus framing
+        budget = 82  # One array, 41 values and 40 commas.
+        with (
+            patch.object(response_snapshot, "MAX_JSON_UNITS", budget - 1),
+            patch.object(
+                response_snapshot.json, "loads", side_effect=AssertionError
+            ) as loads,
+            self.assertRaises(response_snapshot.JsonBudgetError) as raised,
+        ):
+            response_snapshot.decode_json(wide)
+        self.assertIn("structural complexity budget", str(raised.exception))
+        loads.assert_not_called()
+        with patch.object(response_snapshot, "MAX_JSON_UNITS", budget):
+            self.assertEqual(response_snapshot.decode_json(wide), json.loads(wide))
+
+    def test_scanner_stops_at_the_first_over_budget_token(self):
+        class NoSuffixScan(bytes):
+            def __iter__(self):
+                yield from b"[0,"
+                raise AssertionError("Scanner continued after the budget was exceeded")
+
+        with (
+            patch.object(response_snapshot, "MAX_JSON_UNITS", 2),
+            self.assertRaises(response_snapshot.JsonBudgetError),
+        ):
+            response_snapshot.check_json_budget(NoSuffixScan())
+
+    def test_decode_budget_counts_string_interiors_once(self):
+        with patch.object(response_snapshot, "MAX_JSON_UNITS", 1):
+            self.assertIsNone(response_snapshot.decode_json(b"null"))
+            self.assertEqual(response_snapshot.decode_json(b'"a\\"b{}[]:"'), 'a"b{}[]:')
+        escaped = b'{"a\\"{}[]:": "brace\\"{}[]:"}'
+        budget = 4  # One object, two strings and a colon.
+        with patch.object(response_snapshot, "MAX_JSON_UNITS", budget):
+            self.assertEqual(
+                response_snapshot.decode_json(escaped), {'a"{}[]:': 'brace"{}[]:'}
+            )
+        with (
+            patch.object(response_snapshot, "MAX_JSON_UNITS", budget - 1),
+            self.assertRaises(response_snapshot.JsonBudgetError),
+        ):
+            response_snapshot.decode_json(escaped)
+        with self.assertRaises(response_snapshot.SnapshotError):
+            response_snapshot.decode_json(b'{"a":NaN}')
+
+    def test_long_strings_and_unterminated_escaped_quotes(self):
+        valid = b'"' + rb"\"\\\u0061{[]},:" * 16384 + b'"'
+        unterminated = b'"' + rb"\"" * (128 * 1024)
+        with patch.object(response_snapshot, "MAX_JSON_UNITS", 1):
+            self.assertEqual(response_snapshot.decode_json(valid), json.loads(valid))
+            with self.assertRaises(json.JSONDecodeError):
+                response_snapshot.decode_json(unterminated)
+
+    def test_numbers_count_once_at_the_budget_boundary(self):
+        numbers = b"[0, -12, 1.25, -0.5, 1e9, -2.5e+4, 3E-2]"
+        with patch.object(response_snapshot, "MAX_JSON_UNITS", 14):
+            self.assertEqual(
+                response_snapshot.decode_json(numbers), json.loads(numbers)
+            )
+        with (
+            patch.object(response_snapshot, "MAX_JSON_UNITS", 13),
+            self.assertRaises(response_snapshot.JsonBudgetError),
+        ):
+            response_snapshot.decode_json(numbers)
+        with patch.object(response_snapshot, "MAX_JSON_UNITS", 2):
+            for malformed in (b"[1e+]", b"[--1]", b"[0.]", b"[01]"):
+                with (
+                    self.subTest(malformed=malformed),
+                    self.assertRaises(json.JSONDecodeError),
+                ):
+                    response_snapshot.decode_json(malformed)
+
+    def test_offline_wide_documents_stay_supported(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "wide.json"
+            count = 262143  # Even this dense shape stays below 1,000,000 units.
+            path.write_bytes(b"[" + b"1," * (count - 1) + b"1]")
+            self.assertLessEqual(
+                path.stat().st_size, response_snapshot.MAX_SNAPSHOT_BYTES
+            )
+            status, stdout, stderr = run_cli("--read-json", str(path))
+            self.assertEqual(status, 0, stderr)
+            self.assertIn(f"Root: array ({count} items)", stdout)
+            # The structural report still applies its own independent truncation.
+            self.assertIn("Report truncated at 256 KiB", stdout)
+            self.assertLessEqual(len(stdout.encode("utf-8")), 256 * 1024)
+
+    def test_formatted_size_matches_actual_bytes(self):
+        fixtures = (
+            {},
+            [],
+            {"a": [1, 2.5, True, False, None, "s"]},
+            {'k"\\': {"deep": [[[]]]}},
+            ["x" * 300, "å" * 300],
+            {"tab": "\t\n\f\b\r\x7f\x00", "quote": '"\\'},
+            [12345678901234567890, 1.5e-7, -0.0],
+        )
+        for value in fixtures:
+            actual = len(json.dumps(value, indent=2, ensure_ascii=True))
+            self.assertEqual(apiweave.formatted_size(value, actual), actual, value)
+            self.assertIsNone(apiweave.formatted_size(value, actual - 1), value)
+
+    def test_format_bounded_json_rejects_before_rendering(self):
+        mixed = "ASCII" * 8 + "å"
+        expected = json.dumps(mixed)
+        with patch.object(apiweave, "REQUEST_MAX_JSON_BYTES", len(expected) + 1):
+            self.assertEqual(apiweave.format_bounded_json(mixed), expected)
+            with patch.object(
+                apiweave.json.JSONEncoder,
+                "iterencode",
+                side_effect=AssertionError("rendering attempted"),
+            ):
+                self.assertIsNone(apiweave.format_bounded_json(mixed + "x"))
+                self.assertIsNone(apiweave.format_bounded_json(["\U0001f600" * 4]))
+
+    def test_escape_length_matches_ascii_json_at_the_boundary(self):
+        for value in ("", 'x"\\\b\t\n\f\r\0\x1f\x7f', "aå中\ud800\U0001f600"):
+            with self.subTest(value=value):
+                expected = len(json.dumps(value, ensure_ascii=True))
+                self.assertEqual(escaped_len(value, expected), expected)
+                self.assertIsNone(escaped_len(value, expected - 1))
+
+    def test_bounded_pointer_and_line_limits(self):
+        self.assertEqual(response_snapshot.bounded_pointer((), 2), '""')
+        self.assertEqual(response_snapshot.bounded_pointer(("a",), 4), '"/a"')
+        self.assertIsNone(response_snapshot.bounded_pointer(("a",), 3))
+        self.assertIsNone(response_snapshot.bounded_pointer(("x" * 100,), 50))
+        huge = "k" * (300 * 1024)
+        report = response_snapshot.json_report({huge: 1, "ok": 2})
+        self.assertIn(response_snapshot.TRUNCATION_NOTICE, report)
+        self.assertIn('"/ok"', report)
+        self.assertLessEqual(len(report.encode("utf-8")), 256 * 1024)
+        comparison = response_snapshot.json_comparison_report({huge: 1}, {huge: 2})
+        self.assertIn(response_snapshot.TRUNCATION_NOTICE, comparison)
+        self.assertLessEqual(len(comparison.encode("utf-8")), 256 * 1024)
+
+    def test_pointer_expansion_and_comparison_heading_are_bounded(self):
+        path = ("a~/\U0001f600", '"\x1b')
+        expected = json.dumps('/a~0~1\U0001f600/"\x1b')
+        self.assertEqual(
+            response_snapshot.bounded_pointer(path, len(expected)), expected
+        )
+        self.assertIsNone(response_snapshot.bounded_pointer(path, len(expected) - 1))
+        huge = "~/" * 75
+        before, after = {huge: 1}, {huge: 2}
+        with (
+            patch.object(response_snapshot, "MAX_REPORT_BYTES", 256),
+            patch.object(
+                response_snapshot.json, "dumps", side_effect=AssertionError("escaped")
+            ),
+        ):
+            self.assertIsNone(response_snapshot.bounded_pointer((huge,), 256))
+            report = response_snapshot.json_comparison_report(before, after, (huge,))
+        self.assertEqual(
+            report.splitlines(),
+            ["OFFLINE JSON COMPARISON", response_snapshot.TRUNCATION_NOTICE],
+        )
+
+    def test_comparison_reports_change_after_unchanged_oversized_key(self):
+        huge = "~/" * 75
+        before = {huge: {"nested": [1]}, "~z": 1}
+        after = {huge: {"nested": [1]}, "~z": 2}
+        with patch.object(response_snapshot, "MAX_REPORT_BYTES", 256):
+            report = response_snapshot.json_comparison_report(before, after)
+        self.assertIn('Changed "/~0z" (number)', report)
+        self.assertNotIn(response_snapshot.TRUNCATION_NOTICE, report)
+
+    def test_bounded_join_counts_utf8_bytes_exactly(self):
+        self.assertEqual(bounded_join(("å", "b"), "", limit=4, notice="!"), "åb")
+        self.assertEqual(bounded_join(("å", "b"), "", limit=3, notice="!"), "å!")
+        self.assertEqual(bounded_join(("abc", "de"), "", limit=5, notice="!"), "abc!")
+        self.assertEqual(bounded_join((), "", limit=5, notice="!"), "")
+
+    def test_snapshot_reader_applies_the_same_budget(self):
+        snapshot = json.dumps(
+            {
+                "schema": "apiweave-response-v1",
+                "apiweave_version": "1.9.1",
+                "operation": "postman-echo",
+                "metadata": {
+                    "source": "HTTP",
+                    "method": "GET",
+                    "status": 200,
+                    "reason": "OK",
+                    "media_type": "application/json",
+                    "duration_ms": 1.0,
+                    "decoded_bytes": 2,
+                },
+                "response": [0, 0],
+            }
+        ).encode("utf-8")
+        budget = 50
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshot.json"
+            path.write_bytes(snapshot)
+            with patch.object(response_snapshot, "MAX_JSON_UNITS", budget - 1):
+                status, stdout, stderr = run_cli("--read-response", str(path))
+                self.assertEqual(status, 1)
+                self.assertIn("structural complexity budget", stderr)
+            with patch.object(response_snapshot, "MAX_JSON_UNITS", budget):
+                status, stdout, stderr = run_cli("--read-response", str(path))
+                self.assertEqual(status, 0, stderr)
+                self.assertIn("Root: array (2 items)", stdout)
 
 
 class JsonInspectionTests(unittest.TestCase):
@@ -1298,13 +1508,14 @@ class JsonInspectionTests(unittest.TestCase):
         self.assertTrue(stdout.endswith(response_snapshot.TRUNCATION_NOTICE + "\n"))
         self.assertLessEqual(len(stdout.encode("utf-8")), 256 * 1024)
         self.assertNotIn('"/field11999"', stdout)
-        original = response_snapshot.pointer
+        original = response_snapshot.bounded_pointer
         with (
             patch("response_snapshot.MAX_REPORT_BYTES", 400),
-            patch("response_snapshot.pointer", wraps=original) as render,
+            patch("response_snapshot.bounded_pointer", wraps=original) as render,
         ):
             status, stdout, _ = self.inspect(value)
         self.assertEqual(status, 0)
+        self.assertGreater(render.call_count, 0)
         self.assertLess(render.call_count, 30)
         self.assertLessEqual(len(stdout.encode("utf-8")), 400)
         status, stdout, _ = self.inspect({"é" * 80000: 0})
@@ -1453,7 +1664,7 @@ class JsonInspectionTests(unittest.TestCase):
             XDG_CACHE_HOME=str(self.directory / "cache"),
         )
         for args, expected, message in (
-            (("--version",), 0, "APIWeave 1.9.0"),
+            (("--version",), 0, "APIWeave 1.9.1"),
             (("--help",), 0, "--read-json FILE"),
             (
                 ("--read-json=./" + self.path.name, "--json-path", "/data/0"),
@@ -1950,15 +2161,16 @@ class JsonComparisonTests(unittest.TestCase):
             stdout.endswith("Report truncated at 256 KiB; results are incomplete.\n")
         )
         self.assertLessEqual(len(stdout.encode()), 256 * 1024)
-        original = response_snapshot.pointer
+        original = response_snapshot.bounded_pointer
         with (
             patch("response_snapshot.MAX_REPORT_BYTES", 400),
-            patch("response_snapshot.pointer", wraps=original) as render,
+            patch("response_snapshot.bounded_pointer", wraps=original) as render,
         ):
             status, stdout, _ = self.compare()
         self.assertEqual(status, 0)
         self.assertIn(response_snapshot.TRUNCATION_NOTICE, stdout)
         self.assertLessEqual(len(stdout.encode()), 400)
+        self.assertGreater(render.call_count, 0)
         self.assertLess(render.call_count, 30)
 
     def test_invalid_and_repeated_combinations_precede_loading(self):

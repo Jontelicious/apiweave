@@ -1,4 +1,4 @@
-# APIWeave v1.9.0
+# APIWeave v1.9.1
 
 **API & Web Data Inspection Toolkit**
 
@@ -7,8 +7,9 @@ authorized HTTP and HTTPS endpoints with `--url`. It also inspects local API
 documentation, JSON, HTML, and website metadata, and demonstrates a live API
 request chain with PokéAPI.
 
-[v1.9.0 is published on GitHub](https://github.com/Jontelicious/apiweave/releases/tag/v1.9.0).
-Permanent Fedora installation of that release remains pending.
+The latest published release is [v1.9.0](https://github.com/Jontelicious/apiweave/releases/tag/v1.9.0).
+This checkout adds configurable response limits for v1.9.1. GitHub publication
+of v1.9.1 and permanent Fedora installation are pending.
 
 ![APIWeave v1.8.1 terminal banner](docs/banner.png)
 
@@ -88,12 +89,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.9.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.9.1-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.9.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.9.1-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -171,6 +172,8 @@ python apiweave.py --help
 - `--request OPERATION`: send one fixed public demo GET or POST and show response metadata.
 - `--url URL`: send one request to an authorized API. See [General-purpose HTTP
   requests](#general-purpose-http-requests) for its options.
+- `--max-response-size N`: set the `--url` response body limit to an integer
+  from 1 through 16 MiB. Defaults to 1 MiB. Specify at most once.
 - `--param KEY=VALUE`: repeat to add query parameters with `--url` or `--request postman-echo`.
 - `--json VALUE`: send inline JSON with `--url`. `--request postman-echo-post`
   requires one JSON object and does not accept `--param`.
@@ -205,7 +208,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.9.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.9.1` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -308,7 +311,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.9.0                                    | o
+  o | APIWeave v1.9.1                                    | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -383,6 +386,14 @@ apiweave --url 'https://localhost:8443/items' --method HEAD \
   --header-env Authorization=APIWEAVE_AUTH --ca-bundle lab-ca.pem --timeout 5
 ```
 
+For example, inspect the Bulbasaur record from PokéAPI using the 1 MiB default,
+or set a 4 MiB limit explicitly:
+
+```bash
+apiweave --url 'https://pokeapi.co/api/v2/pokemon/bulbasaur'
+apiweave --url 'https://pokeapi.co/api/v2/pokemon/bulbasaur' --max-response-size 4
+```
+
 - Omit `--method` for `GET`. Other methods: `HEAD`, `OPTIONS`, `POST`, `PUT`,
   `PATCH`, and `DELETE`. Only `POST`, `PUT`, and `PATCH` accept a body.
 - Use an explicit `http://` or `https://` URL. Localhost, private addresses,
@@ -424,14 +435,42 @@ section. Chunked responses require CRLF after each chunk's data and at the end o
 the trailer section. The client accepts spaces and horizontal tabs around
 `Transfer-Encoding: chunked` but rejects conflicting framing.
 
+`--url` accepts up to 1 MiB (1,048,576 bytes) of response body by default. Use
+`--max-response-size N` once to select an integer limit from 1 through 16 MiB.
+This option works only with `--url`. Invalid use exits `2` before networking.
+A body over the selected limit exits `1` with `Response body exceeds the N MiB
+limit.` and no body output. A valid oversized `Content-Length` is rejected
+before the body read. Chunk framing metadata has a separate 64 KiB limit.
+The client also rejects compressed and incomplete bodies.
+
+Decoding and rendering apply their own limits, independent of the configured
+response size. Before parsing, JSON must fit a structural budget of 1,000,000
+units. A single-pass scanner counts each object or array start, comma, colon,
+key string and scalar value as one unit. A complete number counts once,
+including its sign, fraction and exponent. Escaped quotes and structural
+characters inside strings do not add units. The budget bounds the parsed object
+graph for wide or repetitive structures while accepting every valid 512 KiB
+offline document. A response over the budget exits `1` with `Response JSON
+exceeds the structural complexity budget.` Rendering keeps fixed limits:
+structural reports cap at 256 KiB with a truncation notice, formatted JSON at
+512 KiB, and raw `--show-body` display at 64 KiB. Formatted JSON checks exact
+escaped size before rendering. Field paths check both JSON Pointer and JSON
+string escaping before expanding each segment.
+
 Stdout shows a bounded structure report for JSON media types. It includes field
 names and types, but no scalar values. `--show-body` explicitly displays escaped
 JSON, UTF-8 text, or a byte representation. This output can expose sensitive
-response data. The client accepts up to 64 KiB of response body and rejects
-compressed, incomplete, or oversized bodies. General-purpose responses are
-never cached or saved as snapshots. Redirects are reported without following
-them or printing their `Location` headers. The client sends no retries and
-never follows links from response bodies.
+response data. The JSON validation depth limit (512 levels), structural
+report limit (256 KiB), formatted JSON limit (512 KiB), and 64 KiB raw
+display limit are enforced independently of `--max-response-size`.
+`--show-body` exits `1` if formatted JSON exceeds its limit or if a text or
+binary body exceeds the 64 KiB raw display limit. The escaped
+preview of invalid JSON is also limited to bodies of at most 64 KiB.
+General-purpose responses are never cached or saved as snapshots. The 512 KiB
+snapshot cap still applies to `--save-response`, which is available only with
+fixed demo requests. Redirects are reported without following them or printing
+their `Location` headers. The client sends no retries and never follows links
+from response bodies.
 
 Exit codes: `0` for a successfully processed 2xx response, `1` for non-2xx
 responses or runtime failures, and `2` for invalid request arguments. HTTP
@@ -728,7 +767,10 @@ a selected subtree.
 
 Inputs must be regular local **UTF-8** files no larger than **512 KiB**.
 Duplicate object keys, non-finite numbers (including overflowing floats),
-malformed JSON and excessive nesting are rejected. UTF-8 BOMs and UTF-16/32
+malformed JSON and excessive nesting are rejected. Parsing also enforces the
+**1,000,000-unit structural budget** described for `--url`, so a 512 KiB
+document of minimum-size elements remains supported while pathological
+width stays bounded. UTF-8 BOMs and UTF-16/32
 input are not accepted. Filenames do not need a `.json` extension.
 Standard Python floating-point parsing still applies; this is not a
 precision-sensitive numeric inspection tool.
@@ -1122,6 +1164,22 @@ options or directives are needed for coursework, switch to static project
 dependencies and verify consistency between both files.
 Setuptools is a build-time dependency; Ruff and the test suite are not needed
 at runtime. Use an isolated environment for installation.
+
+## Changelog
+
+### v1.9.1
+
+- AW191: raise the `--url` response body limit from 64 KiB to 1 MiB by default.
+  Add `--max-response-size N` for limits of 1–16 MiB (AWPR02-F01).
+- AW191-R1: enforce an independent 1,000,000-unit JSON structural decoding
+  budget before parsing, bound field-path and escape rendering without
+  oversized temporary strings, and verify bounded response reads with
+  regression spies.
+- AW191-R2: scan JSON complexity in constant auxiliary space, count escaped
+  output exactly, and size deeply nested JSON without recursion. Keep later
+  differences visible after unchanged oversized keys.
+- Keep HTTP framing, chunk metadata, JSON validation and display, and snapshot
+  limits separate from the configurable body limit.
 
 ## Python compatibility
 
