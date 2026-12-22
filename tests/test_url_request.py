@@ -10,6 +10,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppres
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
+from stat import S_IMODE
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from unittest.mock import patch
@@ -492,7 +493,7 @@ class URLRequestTests(unittest.TestCase):
                     big_string,
                     ("--max-response-size", "4"),
                     0,
-                    "Root: array (1 items)",
+                    "Root: array (1 item)",
                 ),
                 (deep, (), 1, "Response contained invalid or unsupported JSON."),
             ):
@@ -806,7 +807,7 @@ class URLRequestTests(unittest.TestCase):
                 (
                     ("--json-path", ""),
                     0,
-                    ('Selected path: ""', "Root: object (1 fields)"),
+                    ('Selected path: ""', "Root: object (1 field)"),
                 ),
                 (
                     ("--json-path", "/moves"),
@@ -816,7 +817,7 @@ class URLRequestTests(unittest.TestCase):
                 (
                     ("--json-path", "/moves/24"),
                     0,
-                    ('Selected path: "/moves/24"', "Root: object (1 fields)"),
+                    ('Selected path: "/moves/24"', "Root: object (1 field)"),
                 ),
                 (
                     ("--json-path", "/moves", "--depth", "0"),
@@ -890,7 +891,7 @@ class URLRequestTests(unittest.TestCase):
                 (
                     "/eleven",
                     (),
-                    ('"/9": number', "... (item limit; 1 items not shown)"),
+                    ('"/9": number', "... (item limit; 1 item not shown)"),
                     ('"/10":',),
                 ),
                 (
@@ -975,6 +976,515 @@ class URLRequestTests(unittest.TestCase):
             code, stdout, stderr = run_cli("--url", url, "--max-items", "10")
             self.assertEqual(code, 1, stderr)
             self.assertIn("Response body exceeds the 1 MiB limit.", stderr)
+
+    def test_save_response_round_trip_and_comparison(self):
+        def wire(path, payload, content_type=b"application/json"):
+            return (
+                b"HTTP/1.1 200 OK\r\nContent-Type: " + content_type + b"\r\n"
+                b"Connection: close\r\nX-Fixture: fixture-header-secret\r\n"
+                b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
+            )
+
+        before = b'{"value":"fixture-body-value"}'
+        after = json.dumps({"moves": [{"name": "fixture-move"}]}).encode("ascii")
+        with (
+            loopback_server() as (server, url),
+            TemporaryDirectory() as directory,
+        ):
+            server.raw_responses["/before"] = wire("/before", before)
+            server.raw_responses["/after"] = wire("/after", after)
+            target = Path(directory)
+            snapshots = []
+            for name, path, payload in (
+                ("before.json", "/before", before),
+                ("after.json", "/after", after),
+            ):
+                saved = target / name
+                with patch("apiweave.time.perf_counter", side_effect=(1.0, 1.25)):
+                    code, stdout, stderr = run_cli(
+                        "--url",
+                        url + path,
+                        "--param",
+                        "token=fixture-query-secret",
+                        "--save-response",
+                        str(saved),
+                    )
+                self.assertEqual(code, 0, stderr)
+                # Ordinary output is unchanged; the warning precedes the request.
+                self.assertIn("Root: object (1 field)", stdout)
+                self.assertIn("Snapshot mode:", stderr)
+                self.assertIn("may contain sensitive information", stderr)
+                self.assertLess(
+                    stderr.index("Snapshot mode:"), stderr.index("[REQUEST]")
+                )
+                self.assertIn(f"Saved response snapshot to {str(saved)!a}", stderr)
+                self.assertEqual(S_IMODE(saved.stat().st_mode), 0o600)
+                snapshot = response_snapshot.load_snapshot(saved)
+                self.assertEqual(
+                    snapshot,
+                    {
+                        "schema": "apiweave-response-v1",
+                        "apiweave_version": apiweave.VERSION,
+                        "operation": "url-get",
+                        "metadata": {
+                            "source": "HTTP",
+                            "method": "GET",
+                            "status": 200,
+                            "reason": "OK",
+                            "media_type": "application/json",
+                            "duration_ms": 250.0,
+                            "decoded_bytes": len(payload),
+                        },
+                        "response": json.loads(payload),
+                    },
+                )
+                # Only the response JSON is stored: no target, query, header or
+                # environment name becomes snapshot metadata.
+                stored = saved.read_bytes()
+                for private in (
+                    b"127.0.0.1",
+                    b"/before",
+                    b"/after",
+                    b"fixture-query-secret",
+                    b"fixture-header-secret",
+                    b"X-Fixture",
+                ):
+                    self.assertNotIn(private, stored)
+                snapshots.append(saved)
+                # Only the snapshot is published: no temporary files remain.
+                self.assertEqual(
+                    sorted(p.name for p in target.iterdir()),
+                    sorted(s.name for s in snapshots),
+                )
+            code, stdout, stderr = run_cli(
+                "--read-response", str(snapshots[0]), "--json-path", "/value"
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn('operation: "url-get"', stdout)
+            self.assertIn("Root: string", stdout)
+            code, stdout, stderr = run_cli(
+                "--compare-responses", *(str(p) for p in snapshots)
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("OFFLINE RESPONSE COMPARISON", stdout)
+            self.assertIn(
+                "Warning: url-get snapshots do not record request targets.", stdout
+            )
+            self.assertIn(
+                "Confirm that both responses came from the intended target.", stdout
+            )
+            self.assertIn('Removed "/value" (string)', stdout)
+            self.assertIn('Added "/moves" (array)', stdout)
+
+    def test_save_response_supports_each_json_root_type(self):
+        with loopback_server() as (server, url), TemporaryDirectory() as directory:
+            for label, payload, content_type in (
+                ("null", b"null", b"application/json"),
+                ("array", b"[1,null]", b"application/json"),
+                ("number", b"1.5", b"application/vnd.fixture+json"),
+                ("string", b'"fixture"', b"application/json"),
+                ("true", b"true", b"application/json"),
+                ("false", b"false", b"application/json"),
+            ):
+                with self.subTest(label=label):
+                    server.raw_responses[f"/{label}"] = (
+                        b"HTTP/1.1 200 OK\r\nContent-Type: "
+                        + content_type
+                        + b"\r\nConnection: close\r\nContent-Length: "
+                        + str(len(payload)).encode()
+                        + b"\r\n\r\n"
+                        + payload
+                    )
+                    saved = Path(directory) / f"{label}.json"
+                    # --show-body is a compatible rendering option.
+                    code, stdout, stderr = run_cli(
+                        "--url",
+                        url + f"/{label}",
+                        "--show-body",
+                        "--save-response",
+                        str(saved),
+                    )
+                    self.assertEqual(code, 0, stderr)
+                    self.assertEqual(json.loads(stdout), json.loads(payload))
+                    self.assertEqual(
+                        response_snapshot.load_snapshot(saved)["response"],
+                        json.loads(payload),
+                    )
+
+    def test_save_response_destination_preflight_precedes_the_request(self):
+        with loopback_server() as (server, url), TemporaryDirectory() as directory:
+            parent = Path(directory)
+            existing = parent / "existing.json"
+            existing.write_text("untouched", encoding="utf-8")
+            for path, message in (
+                (existing, "The destination already exists."),
+                (
+                    parent / "missing" / "snapshot.json",
+                    "The parent directory must exist.",
+                ),
+            ):
+                with self.subTest(path=path):
+                    code, stdout, stderr = run_cli(
+                        "--url", url, "--save-response", str(path)
+                    )
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn(
+                        f"Could not save response snapshot to {str(path)!a}: {message}",
+                        stderr,
+                    )
+            self.assertEqual(server.requests, [])
+            self.assertEqual(existing.read_text(encoding="utf-8"), "untouched")
+            self.assertEqual(list(parent.iterdir()), [existing])
+
+    def test_save_response_rejects_ineligible_responses(self):
+        # Exact decoded-body boundary of the 64 KiB snapshot limit.
+        array_prefix = b"[" + b"0," * 32766
+        within = array_prefix + b"0]"  # 65,535 bytes
+        at_limit = array_prefix + b"10]"  # 65,536 bytes
+        too_large = array_prefix + b"100]"  # 65,537 bytes
+        self.assertEqual(
+            (len(within), len(at_limit), len(too_large)), (65535, 65536, 65537)
+        )
+        deep = 0
+        for _ in range(10):
+            deep = [deep]
+        unserializable = json.dumps([deep] * 2800).encode("ascii")
+        self.assertLessEqual(len(unserializable), 64 * 1024)
+
+        def response(status, content_type=b"application/json", body=b"", headers=b""):
+            return (
+                b"HTTP/1.1 "
+                + status
+                + b"\r\nContent-Type: "
+                + content_type
+                + b"\r\nConnection: close\r\n"
+                + headers
+                + b"Content-Length: "
+                + str(len(body)).encode()
+                + b"\r\n\r\n"
+                + body
+            )
+
+        with loopback_server() as (server, url), TemporaryDirectory() as directory:
+            target = Path(directory)
+            cases = (
+                (
+                    "malformed",
+                    response(b"200 OK", body=b"{"),
+                    "invalid or unsupported JSON",
+                ),
+                (
+                    "non-json",
+                    response(b"200 OK", b"text/plain", b"fixture"),
+                    "requires exactly one valid JSON Content-Type field",
+                ),
+                ("empty", response(b"200 OK"), "Only nonempty JSON responses"),
+                (
+                    "redirect",
+                    response(b"302 Found", headers=b"Location: /elsewhere\r\n"),
+                    "Request returned HTTP 302",
+                ),
+                (
+                    "error",
+                    response(b"500 Internal Server Error", body=b'{"error":1}'),
+                    "Request returned HTTP 500",
+                ),
+                (
+                    "partial",
+                    response(b"206 Partial Content", body=b"{}"),
+                    "Partial responses (HTTP 206)",
+                ),
+                (
+                    "too-large",
+                    response(b"200 OK", body=too_large),
+                    "exceeds the 64 KiB snapshot limit",
+                ),
+                (
+                    "unserializable",
+                    response(b"200 OK", body=unserializable),
+                    "Snapshot exceeds the 512 KiB limit",
+                ),
+            )
+            for label, wire, message in cases:
+                with self.subTest(label=label):
+                    server.raw_responses[f"/{label}"] = wire
+                    saved = target / f"{label}.json"
+                    code, _, stderr = run_cli(
+                        "--url", url + f"/{label}", "--save-response", str(saved)
+                    )
+                    self.assertEqual(code, 1, stderr)
+                    self.assertIn(message, stderr)
+                    self.assertFalse(saved.exists())
+                    # A failed save leaves neither a snapshot nor temporary files.
+            self.assertEqual(list(target.iterdir()), [])
+            for label, body, size in (
+                ("within", within, 65535),
+                ("at-limit", at_limit, 65536),
+                ("too-large", too_large, None),
+            ):
+                with self.subTest(label=label):
+                    server.raw_responses[f"/{label}"] = response(b"200 OK", body=body)
+                    saved = target / f"{label}.json"
+                    code, _, stderr = run_cli(
+                        "--url", url + f"/{label}", "--save-response", str(saved)
+                    )
+                    if size is None:
+                        self.assertEqual(code, 1, stderr)
+                        self.assertIn("exceeds the 64 KiB snapshot limit", stderr)
+                        self.assertFalse(saved.exists())
+                        continue
+                    # Accepted bodies round-trip through the offline reader.
+                    self.assertEqual(code, 0, stderr)
+                    snapshot = response_snapshot.load_snapshot(saved)
+                    self.assertEqual(snapshot["metadata"]["decoded_bytes"], size)
+                    self.assertEqual(len(snapshot["response"]), 32767)
+            self.assertEqual(
+                sorted(p.name for p in target.iterdir()),
+                ["at-limit.json", "within.json"],
+            )
+
+    def test_show_body_renders_without_a_usable_content_type(self):
+        # A missing or invalid Content-Type is not an error: --show-body shows
+        # the escaped byte representation, exactly as before --save-response.
+        payload = b'{"value":"fixture-body-value"}'
+        with loopback_server() as (server, url), TemporaryDirectory() as directory:
+            for label, content_type in (
+                ("missing", b""),
+                ("invalid", b"Content-Type: not-a-media-type\r\n"),
+            ):
+                with self.subTest(label=label):
+                    server.raw_responses[f"/{label}"] = (
+                        b"HTTP/1.1 200 OK\r\n" + content_type + b"Connection: close\r\n"
+                        b"Content-Length: "
+                        + str(len(payload)).encode()
+                        + b"\r\n\r\n"
+                        + payload
+                    )
+                    for options, expected in (
+                        ((), ""),
+                        (("--show-body",), ascii(bytearray(payload)) + "\n"),
+                    ):
+                        code, stdout, stderr = run_cli(
+                            "--url", url + f"/{label}", *options
+                        )
+                        self.assertEqual((code, stdout), (0, expected), stderr)
+                        saved = Path(directory) / f"{label}-{len(options)}.json"
+                        code, saved_stdout, stderr = run_cli(
+                            "--url",
+                            url + f"/{label}",
+                            *options,
+                            "--save-response",
+                            str(saved),
+                        )
+                        # Ordinary stdout is kept; only the snapshot is refused.
+                        self.assertEqual((code, saved_stdout), (1, expected), stderr)
+                        self.assertIn(
+                            "requires exactly one valid JSON Content-Type field", stderr
+                        )
+                        self.assertFalse(saved.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_snapshot_requires_one_unambiguous_json_content_type(self):
+        payload = b'{"value":"fixture-body-value"}'
+
+        def response(content_type):
+            return (
+                b"HTTP/1.1 200 OK\r\n" + content_type + b"Connection: close\r\n"
+                b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
+            )
+
+        json_type = b"Content-Type: application/json\r\n"
+        for label, content_type, media_type in (
+            ("single", json_type, "application/json"),
+            (
+                "vendor",
+                b"Content-Type: application/vnd.fixture+json\r\n",
+                "application/vnd.fixture+json",
+            ),
+            (
+                "parameters",
+                b"Content-Type: Application/JSON; charset=utf-8\r\n",
+                "application/json",
+            ),
+            ("conflicting", json_type + b"Content-Type: text/plain\r\n", None),
+            ("reversed", b"Content-Type: text/plain\r\n" + json_type, None),
+            ("identical", json_type * 2, None),
+            ("combined", b"Content-Type: application/json, text/plain\r\n", None),
+            (
+                "combined-parameters",
+                b"Content-Type: application/json; charset=utf-8, text/plain\r\n",
+                None,
+            ),
+            (
+                "quoted-profile",
+                (
+                    b"Content-Type: application/json; "
+                    b'profile="http://example.test/a, http://example.test/b"\r\n'
+                ),
+                "application/json",
+            ),
+            (
+                "quoted-charset",
+                b'Content-Type: application/json;charset="utf-8,strict"\r\n',
+                "application/json",
+            ),
+            (
+                "parameter-without-value",
+                b"Content-Type: application/json; charset\r\n",
+                None,
+            ),
+            (
+                "trailing-spaces",
+                b"Content-Type: application/json   \r\n",
+                "application/json",
+            ),
+            (
+                "trailing-tabs",
+                b"Content-Type: application/json\t\t\r\n",
+                "application/json",
+            ),
+            (
+                "tab-after-semicolon",
+                b"Content-Type: application/json;\tcharset=utf-8\r\n",
+                "application/json",
+            ),
+            (
+                "space-before-separator",
+                b"Content-Type: application/json ; charset=utf-8\r\n",
+                "application/json",
+            ),
+            (
+                "quoted-with-whitespace",
+                (
+                    b'Content-Type: application/json ;\tprofile="a, b" ;\t'
+                    b'charset="utf-8,strict" \t\r\n'
+                ),
+                "application/json",
+            ),
+            (
+                "malformed-with-whitespace",
+                b"Content-Type: application/json ;\tcharset\r\n",
+                None,
+            ),
+            (
+                "combined-with-whitespace",
+                b"Content-Type: application/json ;\tcharset=utf-8, text/plain\r\n",
+                None,
+            ),
+            (
+                "repeated-with-whitespace",
+                b"Content-Type: application/json \r\nContent-Type: application/json\r\n",
+                None,
+            ),
+            ("space-in-media-type", b"Content-Type: application /json\r\n", None),
+            (
+                "quoted-escapes",
+                b'Content-Type: application/json; profile="a\\"b\\\\c, d"\r\n',
+                "application/json",
+            ),
+            (
+                "long-trailing-whitespace",
+                b"Content-Type: application/json" + b" " * 4096 + b"\r\n",
+                "application/json",
+            ),
+            (
+                "long-whitespace-around-separator",
+                b"Content-Type: application/json"
+                + b" " * 2000
+                + b";\t"
+                + b" " * 2000
+                + b"charset=utf-8\r\n",
+                "application/json",
+            ),
+            (
+                "long-tab-run-without-semicolon",
+                b"Content-Type: application/json" + b"\t" * 4096 + b"end\r\n",
+                None,
+            ),
+            (
+                "long-whitespace-malformed-parameter",
+                b"Content-Type: application/json" + b" \t" * 1000 + b"charset\r\n",
+                None,
+            ),
+            ("invalid", b"Content-Type: not-a-media-type\r\n", None),
+            ("missing", b"", None),
+        ):
+            with (
+                self.subTest(label=label),
+                loopback_server() as (server, url),
+                TemporaryDirectory() as directory,
+            ):
+                server.raw_responses["/"] = response(content_type)
+                ordinary = run_cli("--url", url)
+                self.assertEqual(ordinary[0], 0, ordinary[2])
+                saved = Path(directory) / "snapshot.json"
+                code, stdout, stderr = run_cli(
+                    "--url", url, "--save-response", str(saved)
+                )
+                if media_type is None:
+                    self.assertEqual((code, stdout), (1, ordinary[1]), stderr)
+                    self.assertIn(
+                        "requires exactly one valid JSON Content-Type field", stderr
+                    )
+                    self.assertFalse(saved.exists())
+                    self.assertEqual(list(Path(directory).iterdir()), [])
+                else:
+                    self.assertEqual(code, 0, stderr)
+                    metadata = response_snapshot.load_snapshot(saved)["metadata"]
+                    self.assertEqual(metadata["media_type"], media_type)
+                    self.assertEqual(metadata["decoded_bytes"], len(payload))
+
+    def test_save_response_publication_failures_keep_output_and_clean_up(self):
+        with loopback_server() as (_, url), TemporaryDirectory() as directory:
+            parent = Path(directory)
+            original = apiweave.display_url_body
+
+            def colliding_display(*args, **kwargs):
+                # Another writer claims the destination after preflight.
+                (parent / "snapshot.json").write_text("other", encoding="utf-8")
+                return original(*args, **kwargs)
+
+            # A read-only directory fails the real temporary-file creation.
+            parent.chmod(0o500)
+            try:
+                code, stdout, stderr = run_cli(
+                    "--url", url, "--save-response", str(parent / "snapshot.json")
+                )
+            finally:
+                parent.chmod(0o700)
+            self.assertEqual(code, 1)
+            self.assertIn("Root: object (1 field)", stdout)
+            self.assertIn("Could not save response snapshot", stderr)
+            self.assertEqual(list(parent.iterdir()), [])
+
+            # A failed link still removes the private temporary directory.
+            with patch.object(
+                Path, "hardlink_to", side_effect=OSError(errno.ENOSPC, "No space")
+            ):
+                code, stdout, stderr = run_cli(
+                    "--url", url, "--save-response", str(parent / "snapshot.json")
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("Root: object (1 field)", stdout)
+            self.assertIn("Could not save response snapshot", stderr)
+            self.assertEqual(list(parent.iterdir()), [])
+
+            # A late collision never replaces the existing file.
+            with patch("apiweave.display_url_body", side_effect=colliding_display):
+                code, stdout, stderr = run_cli(
+                    "--url",
+                    url,
+                    "--show-body",
+                    "--save-response",
+                    str(parent / "snapshot.json"),
+                )
+            self.assertEqual(code, 1)
+            self.assertIn('"fixture-body-value"', stdout)
+            self.assertIn("The destination already exists.", stderr)
+            self.assertEqual(
+                (parent / "snapshot.json").read_text(encoding="utf-8"), "other"
+            )
+            self.assertEqual([p.name for p in parent.iterdir()], ["snapshot.json"])
 
     def test_legacy_show_body_abbreviations_resolve_to_show_body(self):
         payload = b'{"value":"fixture-body-value"}'
@@ -1153,6 +1663,7 @@ class URLRequestTests(unittest.TestCase):
         http = ("--url", "http://127.0.0.1/path?token=fixture-secret")
         https = ("--url", "https://127.0.0.1/")
         post = http + ("--method", "POST")
+        save = ("--save-response", "snapshot.json")
         with (
             TemporaryDirectory() as directory,
             patch("apiweave.HTTPConnection") as cleartext,
@@ -1166,7 +1677,6 @@ class URLRequestTests(unittest.TestCase):
                 ("--method", "GET"),
                 http + ("--openapi", "missing.json"),
                 http + ("--url", http[1]),
-                http + ("--save-response", "missing.json"),
                 ("--url", "ftp://localhost/path"),
                 ("--url", "http://fixture-secret@localhost"),
                 ("--url", "http://localhost:65536"),
@@ -1223,6 +1733,12 @@ class URLRequestTests(unittest.TestCase):
                 http + ("--headers-only", "--headers-only"),
                 http + ("--json-path", "no-slash"),
                 http + ("--json-path", "", "--json-path", "/x"),
+                http + save + ("--method", "POST"),
+                http + save + ("--header", "X-Fixture: value"),
+                http + save + ("--header-env", "FIXTURE_NAME"),
+                http + save + ("--json-path", ""),
+                http + save + ("--headers-only",),
+                http + save + save,
                 http + ("--depth", "11"),
                 http + ("--depth", "1", "--depth", "2"),
                 http + ("--max-items", "0"),

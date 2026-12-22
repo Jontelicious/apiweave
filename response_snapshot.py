@@ -14,8 +14,13 @@ from openapi_reader import (
 
 SNAPSHOT_SCHEMA = "apiweave-response-v1"
 MAX_SNAPSHOT_BYTES = 512 * 1024
+# Snapshots store the complete response, so they admit less than live ingestion.
+MAX_SNAPSHOT_RESPONSE_BYTES = 64 * 1024
 MAX_RESPONSE_DEPTH = 512
 DEFAULT_MAX_ITEMS = 10
+# Reserved identity for general-purpose GET snapshots. Request targets are
+# deliberately not recorded, so they cannot leak into the file.
+URL_SNAPSHOT_OPERATION = "url-get"
 TRUNCATION_NOTICE = "Report truncated at 256 KiB; results are incomplete."
 METADATA_FIELDS = (
     "source",
@@ -105,7 +110,7 @@ def validate_metadata(metadata):
         or type(duration) not in (int, float)
         or duration < 0
         or type(size) is not int
-        or not 0 <= size <= 64 * 1024
+        or not 0 <= size <= MAX_SNAPSHOT_RESPONSE_BYTES
     ):
         raise SnapshotError("Invalid HTTP response metadata.")
 
@@ -266,6 +271,13 @@ def bounded_pointer(path, limit):
 _LINE_SLACK = 64
 
 
+def plural(count, singular, plural_form=None):
+    """Name one unit exactly; keep the established plural wording elsewhere."""
+    if count == 1:
+        return singular
+    return plural_form or singular + "s"
+
+
 def describe_structure(value, path=(), depth=2, level=0, max_items=DEFAULT_MAX_ITEMS):
     """Yield types and sizes only, with depth measured from the selected root."""
     if level == 0:
@@ -277,8 +289,8 @@ def describe_structure(value, path=(), depth=2, level=0, max_items=DEFAULT_MAX_I
     kind = JSON_TYPES[type(value)]
     size = ""
     if kind in ("object", "array"):
-        unit = "fields" if kind == "object" else "items"
-        size = f" ({len(value)} {unit})"
+        unit = "field" if kind == "object" else "item"
+        size = f" ({len(value)} {plural(len(value), unit)})"
     label = (
         "Root" if level == 0 else bounded_pointer(path, MAX_REPORT_BYTES - _LINE_SLACK)
     )
@@ -289,7 +301,11 @@ def describe_structure(value, path=(), depth=2, level=0, max_items=DEFAULT_MAX_I
     if kind not in ("object", "array") or not value:
         return
     if level == depth:
-        yield f"{'  ' * (level + 1)}... (depth limit; {len(value)} children not shown)"
+        children = len(value)
+        yield (
+            f"{'  ' * (level + 1)}... (depth limit; "
+            f"{children} {plural(children, 'child', 'children')} not shown)"
+        )
         return
     if kind == "array" and len(value) > max_items:
         # Only arrays are capped, so object keys stay complete for navigation.
@@ -297,9 +313,10 @@ def describe_structure(value, path=(), depth=2, level=0, max_items=DEFAULT_MAX_I
             yield from describe_structure(
                 value[index], (*path, index), depth, level + 1, max_items
             )
+        omitted = len(value) - max_items
         yield (
             f"{'  ' * (level + 1)}"
-            f"... (item limit; {len(value) - max_items} items not shown)"
+            f"... (item limit; {omitted} {plural(omitted, 'item')} not shown)"
         )
         return
     children = (
@@ -328,7 +345,8 @@ def json_report(value, path=(), depth=2, max_items=DEFAULT_MAX_ITEMS):
 def describe_response(value):
     kind = JSON_TYPES[type(value)]
     if kind == "object":
-        yield f"Root: object ({len(value)} fields)"
+        fields = len(value)
+        yield f"Root: object ({fields} {plural(fields, 'field')})"
         for key in sorted(value):
             child = bounded_pointer((key,), MAX_REPORT_BYTES - _LINE_SLACK)
             if child is None:
@@ -336,7 +354,8 @@ def describe_response(value):
                 return
             yield f"  {child}: {JSON_TYPES[type(value[key])]}"
     elif kind == "array":
-        yield f"Root: array ({len(value)} items)"
+        items = len(value)
+        yield f"Root: array ({items} {plural(items, 'item')})"
     else:
         yield f"Root: {kind}"
 
@@ -437,6 +456,11 @@ def report_lines(before, after, *, structure=None):
     yield "OFFLINE RESPONSE COMPARISON"
     if before["operation"] != after["operation"]:
         yield "Warning: snapshots describe different operations."
+    if URL_SNAPSHOT_OPERATION in (before["operation"], after["operation"]):
+        yield (
+            "Warning: url-get snapshots do not record request targets. "
+            "Confirm that both responses came from the intended target."
+        )
     new_metadata = snapshot_metadata(after)
     yield "Metadata changes:"
     changed = False

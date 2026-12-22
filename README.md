@@ -1,4 +1,4 @@
-# APIWeave v1.11.0
+# APIWeave v1.12.0
 
 **API & Web Data Inspection Toolkit**
 
@@ -7,11 +7,13 @@ authorized HTTP and HTTPS endpoints with `--url`. It also inspects local API
 documentation, JSON, HTML, and website metadata, and demonstrates a live API
 request chain with PokéAPI.
 
-The latest published release is [v1.11.0](https://github.com/Jontelicious/apiweave/releases/tag/v1.11.0).
-This checkout matches the published v1.11.0 release, which adds response
-output controls on top of the v1.10.0 release: `--headers-only`,
-`--json-path` and `--depth` for live `--url` responses, and compact array
-rendering with `--max-items`. Permanent Fedora installation is pending.
+The latest published release is [v1.11.0](https://github.com/Jontelicious/apiweave/releases/tag/v1.11.0),
+which adds response output controls: `--headers-only`, `--json-path` and
+`--depth` for live `--url` responses, and compact array rendering with
+`--max-items`. This checkout is the v1.12.0 release: it adds snapshots of
+general-purpose `GET` responses through `--save-response`, with capture,
+offline readback and comparison verified against a synthetic local fixture.
+Permanent Fedora installation is pending.
 
 ![APIWeave v1.8.1 terminal banner](docs/banner.png)
 
@@ -95,12 +97,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.11.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.12.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.11.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.12.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -187,7 +189,8 @@ python apiweave.py --help
 - `--json VALUE`: send inline JSON with `--url`. `--request postman-echo-post`
   requires one JSON object and does not accept `--param`.
 - `--save-response FILE`: save a response snapshot to a new file. Use once with
-  `--request` only.
+  `--request`, or with `--url` for a `GET` request whose response is nonempty
+  JSON up to 64 KiB.
 - `--read-response FILE`: inspect a saved response snapshot offline.
 - `--compare-responses BEFORE AFTER`: compare two saved response snapshots offline.
 - `--compare-json BEFORE AFTER`: compare two local JSON documents offline.
@@ -228,7 +231,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.11.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.12.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -331,7 +334,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.11.0                                   | o
+  o | APIWeave v1.12.0                                   | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -578,9 +581,11 @@ header does not prove a protection. Decide security questions from the
 service's own documentation and verified configuration, not from one observed
 response.
 
-General-purpose responses are never cached or saved as snapshots. The 512 KiB
-snapshot cap still applies to `--save-response`, which is available only with
-fixed demo requests. Redirects are reported without following them, and their
+General-purpose responses are never cached. They are saved as snapshots only
+when `--save-response` is given explicitly; see
+[General-purpose response snapshots](#general-purpose-response-snapshots).
+The 512 KiB snapshot cap still applies to `--save-response`, with fixed demo
+requests and with `--url`. Redirects are reported without following them, and their
 `Location` header values are always redacted, including under `--show-headers`
 and `--headers-only`; the field name may still appear in the header block.
 The client sends no retries and never follows links
@@ -676,11 +681,12 @@ python apiweave.py --request postman-echo --param "topic=API testing" --save-res
 python apiweave.py --request postman-echo-post --json '{"topic":"API testing"}' --save-response echo-post.json
 ```
 
-`--save-response` works with all three demo operations. A snapshot is a
+`--save-response` works with all three demo operations and with general-purpose
+`GET` requests made with `--url`. A snapshot is a
 processed JSON record, not a raw HTTP capture or a PokéAPI evolution export.
 It contains `schema` (`apiweave-response-v1`), `apiweave_version`,
-`operation`, `metadata`, and `response`. The `response` value matches the JSON
-on stdout, including removal of top-level Echo headers.
+`operation`, `metadata`, and `response`. For demo operations, the `response`
+value matches the JSON on stdout, including removal of top-level Echo headers.
 
 `metadata` records the source (`HTTP`), method, status, standard reason phrase,
 media type, duration in milliseconds, and decoded byte count. The byte count
@@ -697,11 +703,77 @@ symbolic links. The temporary directory is private, and the snapshot has mode
 `0600` or stricter. The complete UTF-8 snapshot, including metadata and the
 final newline, must fit in 512 KiB. It is never truncated.
 
-If publication fails after a valid response, stdout still contains that JSON.
-The error goes to stderr and the command exits `1`. A preflight failure also
-exits `1`, before a request is sent. Temporary files are cleaned up on
-success or failure. A cleanup error warns that artifacts may remain; a
+Demo requests keep their JSON on stdout if publication fails after a valid
+response. The error goes to stderr and the command exits `1`. A preflight
+failure also exits `1`, before a request is sent. Temporary files are cleaned
+up on success or failure. A cleanup error warns that artifacts may remain; a
 snapshot already saved still counts as a success.
+
+### General-purpose response snapshots
+
+Capture, inspect and compare a live JSON response from an endpoint you are
+authorized to contact:
+
+```bash
+apiweave --url https://jsonplaceholder.typicode.com/posts/1 --save-response before.json
+
+apiweave --read-response before.json
+
+apiweave --compare-responses before.json after.json
+```
+
+Saving is opt-in and prints a warning first: the complete response JSON,
+including its values, is persisted and may contain sensitive information.
+Nothing in the response is sanitized or anonymized.
+
+- **Eligible requests**: `GET` only, with `--url`. `--param`, `--show-body`,
+  `--show-headers`, `--depth` and `--max-items` may be combined with it, and the
+  usual `--timeout`, `--ca-bundle` and `--max-response-size` controls apply.
+  Other methods, `--header`, `--header-env`, `--json-path`, `--headers-only`
+  and a repeated `--save-response` exit `2` before any network activity.
+- **Eligible responses**: a `2xx` status other than `206`, exactly one valid
+  JSON `Content-Type` field (`application/json` or `+json`, parameters such as
+  `charset` allowed), and a nonempty body that is strictly validated UTF-8
+  JSON. Any JSON root type is saved, including `null`, `true`, `false`, arrays
+  and scalars. An HTTP error, redirect, `206`, empty body, non-JSON body,
+  invalid JSON or over-deep JSON exits `1` and writes no snapshot. A missing,
+  invalid, repeated or malformed `Content-Type` field also prevents a
+  snapshot, even when the body is valid JSON. A comma-combined media type such
+  as `application/json, text/plain` is malformed. Commas inside a quoted
+  parameter value, such as `profile="a, b"`, are valid. Spaces and horizontal
+  tabs around the media type and before or after `;` are accepted.
+- **Limits**: the decoded body may be at most 64 KiB and the complete snapshot
+  at most 512 KiB, including metadata and the final newline. These are snapshot
+  limits and are stricter than live ingestion: `--max-response-size` accepts up
+  to 16 MiB, and a larger valid response still displays normally but is not
+  saved. Snapshots are never truncated.
+- **Complete parsed document, bounded display**: the snapshot holds the
+  complete parsed JSON document in APIWeave's own formatting. It is not a
+  byte-identical copy of the original response. Whitespace is not preserved;
+  key order follows the parsed document. Numbers use Python's standard
+  floating-point parsing, so rounding or underflow can change how a value is
+  written. Non-finite and
+  overflowing numbers are rejected, never saved. Terminal output stays
+  structural and bounded, so the file can hold far more than the screen shows.
+  With `--show-body`, stdout is still limited to 512 KiB of formatted JSON.
+- **Destination and exit statuses**: the destination is checked before the
+  request and must be a new file in an existing directory; otherwise the
+  command exits `1` without sending anything. An existing path is never
+  replaced. If the response cannot be saved, or publication fails after a
+  valid response, a diagnostic goes to stderr, the command exits `1`, and no
+  snapshot remains. Temporary files are removed unless a cleanup warning
+  reports otherwise. Stdout keeps its ordinary content: the
+  structural report by default, or the body output with `--show-body`. Demo
+  requests keep their JSON stdout in the same situation.
+- **Operation identity**: every such snapshot records the reserved operation
+  `url-get`. The request URL, query parameters, request headers, response
+  headers, environment variable names and credential values are never stored
+  as metadata. Because targets are not recorded, a comparison involving a
+  `url-get` snapshot warns that you must confirm both responses came from the
+  intended target. Response values can still echo query data or credentials a
+  server returns, so use synthetic data.
+- **Compatibility**: the file uses the same `apiweave-response-v1` schema and
+  reader validation as demo snapshots, and older snapshots remain readable.
 
 ### Offline snapshot analysis
 
@@ -1292,6 +1364,26 @@ at runtime. Use an isolated environment for installation.
 
 ## Changelog
 
+### v1.12.0
+
+- AW1210: extend `--save-response` to general-purpose `GET` requests made with
+  `--url`. A snapshot is written only for a `2xx` response other than `206`
+  with exactly one valid JSON `Content-Type` field and a nonempty body that is
+  strictly validated JSON of at most 64 KiB; any JSON
+  root type is saved, including `null`. The complete snapshot must fit in
+  512 KiB. Saving is opt-in and warns that full response values are persisted.
+- Snapshots from `--url` use the reserved operation `url-get` and record no
+  request URL, query, headers, environment variable names or credentials as
+  metadata. Comparisons involving a `url-get` snapshot warn that request
+  targets are not recorded. Historical snapshots and demo snapshot output are
+  unchanged.
+- With `--url`, `--save-response` rejects other methods, `--header`,
+  `--header-env`, `--json-path` and `--headers-only` with exit `2` before any
+  network activity, and checks the destination before sending the request.
+- Structure and snapshot reports use singular nouns for single entries:
+  `array (1 item)`, `object (1 field)`, `1 child not shown`,
+  `1 item not shown`.
+
 ### v1.11.0
 
 - AW1110: add response output controls for `--url`. `--headers-only` prints
@@ -1368,6 +1460,12 @@ at runtime. Use an isolated environment for installation.
 
 ## Python compatibility
 
+- AgentVM: v1.12.0 release-candidate verification on CPython 3.14.11 and
+  CPython 3.12.15: 208 passing regression tests on each interpreter; Ruff
+  lint, Ruff formatting, and `git diff --check` passed. CPython 3.12.15 used
+  the existing project dependency directory through `PYTHONPATH`; it was not
+  a separately provisioned Python 3.12 environment. Permanent Fedora
+  installation remains pending.
 - AgentVM: v1.11.0 release-candidate verification on CPython 3.14.11 and
   CPython 3.12.15: 201 passing regression tests on each interpreter; Ruff
   lint, Ruff formatting, and `git diff --check` passed; the offline wheel

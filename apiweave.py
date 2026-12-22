@@ -53,8 +53,10 @@ from openapi_reader import text as safe_text
 from response_snapshot import (
     DEFAULT_MAX_ITEMS,
     MAX_SNAPSHOT_BYTES,
+    MAX_SNAPSHOT_RESPONSE_BYTES,
     SNAPSHOT_SCHEMA,
     TRUNCATION_NOTICE,
+    URL_SNAPSHOT_OPERATION,
     JsonBudgetError,
     SnapshotError,
     check_depth,
@@ -132,6 +134,9 @@ URL_ONLY_OPTIONS = {
 }
 # Shared JSON display options that --url accepts alongside the offline modes.
 URL_DISPLAY_OPTIONS = {"json_path", "depth", "max_items"}
+# Snapshot requests may neither select a subtree nor hide the body, so the
+# saved response is exactly the document that was validated and displayed.
+URL_SNAPSHOT_REJECTED_OPTIONS = ("header", "header_env", "json_path", "headers_only")
 MAX_DISPLAY_ITEMS = 1000
 MAX_URL_BYTES = 8 * 1024
 MAX_HEADER_BYTES = 16 * 1024
@@ -139,6 +144,13 @@ MAX_URL_FIELDS = 32
 HTTP_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 CONTENT_TYPE = re.compile(
     rf'{MEDIA_TYPE.pattern}(?: *; *{HTTP_TOKEN}=(?:{HTTP_TOKEN}|"(?:[^"\\]|\\.)*"))*',
+    re.IGNORECASE | re.ASCII,
+)
+# Response Content-Type values allow spaces and horizontal tabs around the ";"
+# separators and may end with whitespace. Quoted parameter values may contain
+# commas; the media type itself may not.
+RESPONSE_CONTENT_TYPE = re.compile(
+    rf'{MEDIA_TYPE.pattern}(?:[ \t]*;[ \t]*{HTTP_TOKEN}=(?:{HTTP_TOKEN}|"(?:[^"\\]|\\.)*"))*',
     re.IGNORECASE | re.ASCII,
 )
 RESERVED_REQUEST_HEADERS = {
@@ -168,7 +180,7 @@ SENSITIVE_RESPONSE_HEADERS = {
     "www-authenticate",
 }
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -1375,6 +1387,12 @@ def show_url_headers(headers, metadata):
     print("\n".join(lines))
 
 
+def json_media_type(media_type):
+    """Accept the JSON media types that live responses validate as JSON."""
+    media_type = media_type or ""
+    return media_type == "application/json" or media_type.endswith("+json")
+
+
 def display_url_body(
     body,
     media_type,
@@ -1386,16 +1404,20 @@ def display_url_body(
 ):
     """Render the ingested body, optionally a selected JSON subtree.
 
+    Return the validated JSON value of the complete document, or None when
+    the body is not a JSON document. A JSON null therefore comes back as None
+    only for a nonempty JSON body; callers tell it apart by the body itself.
     Selection happens only after the body passed ingestion and the existing
     parsing safeguards, and never changes how the body was read. With
     headers_only, JSON media types are still validated but nothing renders.
     """
+    # Raw rendering below needs text; a missing Content-Type is not an error.
     media_type = media_type or ""
-    json_document = media_type == "application/json" or media_type.endswith("+json")
+    json_document = json_media_type(media_type)
     if json_path is not None and (not body or not json_document):
         raise ResponseError("JSON navigation requires a JSON response.")
     if not body:
-        return
+        return None
     if json_document:
         try:
             data = decode_json(body)
@@ -1420,7 +1442,7 @@ def display_url_body(
                 "Response contained invalid or unsupported JSON."
             ) from None
         if headers_only:
-            return
+            return data
         if json_path is not None:
             try:
                 data = resolve_pointer(data, json_path)
@@ -1450,6 +1472,7 @@ def display_url_body(
                 notice=TRUNCATION_NOTICE,
             )
         print(output)
+        return data
     elif show_body:
         if len(body) > URL_MAX_RAW_DISPLAY_BYTES:
             raise ResponseError("Raw body display exceeds the 64 KiB limit.")
@@ -1457,6 +1480,50 @@ def display_url_body(
             print(json.dumps(body.decode("utf-8", errors="replace"), ensure_ascii=True))
         else:
             print(ascii(body))
+    return None
+
+
+def snapshot_media_type(header_fields):
+    """Return the media type of exactly one valid JSON Content-Type field.
+
+    Only snapshot creation uses this; ordinary rendering keeps its established
+    first-field behaviour. Repeated fields and values outside the request
+    Content-Type grammar leave the media type ambiguous, so they never qualify.
+    Quoted parameter values may contain commas; the media type itself may not.
+    """
+    values = [value for name, value in header_fields if name.lower() == "content-type"]
+    if len(values) != 1:
+        return None
+    value = values[0].strip(" \t")
+    if not RESPONSE_CONTENT_TYPE.fullmatch(value):
+        return None
+    media_type = value.partition(";")[0].strip(" \t").lower()
+    if MEDIA_TYPE.fullmatch(media_type) and json_media_type(media_type):
+        return media_type
+    return None
+
+
+def save_url_response_snapshot(path, metadata, header_fields, body, data):
+    """Save a validated general-purpose GET response, or report why not.
+
+    The body already passed transport, framing and JSON validation. Snapshot
+    eligibility is narrower than ordinary ingestion, so it is checked here
+    without reading or parsing anything a second time.
+    """
+    if metadata.status == 206:
+        message = "Partial responses (HTTP 206) cannot be saved as snapshots."
+    elif not body:
+        message = "Only nonempty JSON responses can be saved as snapshots."
+    elif snapshot_media_type(header_fields) is None:
+        message = (
+            "Snapshot creation requires exactly one valid JSON Content-Type field."
+        )
+    elif len(body) > MAX_SNAPSHOT_RESPONSE_BYTES:
+        message = "Decoded response body exceeds the 64 KiB snapshot limit."
+    else:
+        return save_response_snapshot(path, URL_SNAPSHOT_OPERATION, metadata, data)
+    report("[ERROR]", message, RED)
+    return 1
 
 
 def run_url_request(
@@ -1475,7 +1542,24 @@ def run_url_request(
     depth=None,
     max_items=None,
     headers_only=False,
+    save_response=None,
 ):
+    if save_response is not None:
+        # The destination is checked before any network activity.
+        message = new_file_destination_error(save_response)
+        if message is not None:
+            report(
+                "[ERROR]",
+                f"Could not save response snapshot to {str(save_response)!a}: {message}",
+                RED,
+            )
+            return 1
+        report(
+            "[WARN]",
+            "Snapshot mode: the complete response JSON, including values, "
+            "will be saved and may contain sensitive information.",
+            YELLOW,
+        )
     if target.scheme == "https":
         try:
             if ca_bundle is not None and not (
@@ -1506,8 +1590,11 @@ def run_url_request(
                 # getheaders() returns (name, value) pairs with repeats kept,
                 # unlike a plain dict collapse. --headers-only only changes
                 # presentation: the body is still read and validated in full.
+                # A snapshot request also needs the real header fields.
                 final_headers = (
-                    response.getheaders() if (show_headers or headers_only) else None
+                    response.getheaders()
+                    if (show_headers or headers_only or save_response is not None)
+                    else None
                 )
                 response_body = None
                 try:
@@ -1537,7 +1624,7 @@ def run_url_request(
             show_url_headers(final_headers, metadata)
         # display_url_body keeps validating JSON media types even when
         # headers_only suppresses every form of body output.
-        display_url_body(
+        data = display_url_body(
             response_body,
             metadata.media_type,
             show_body,
@@ -1546,6 +1633,12 @@ def run_url_request(
             max_items=max_items,
             headers_only=headers_only,
         )
+        if save_response is not None and successful:
+            # Ordinary output is already shown; a snapshot failure adds its
+            # diagnostic and a failing exit status without withdrawing it.
+            return save_url_response_snapshot(
+                save_response, metadata, final_headers, response_body, data
+            )
     except ResponseError as error:
         message = str(error)
     except TimeoutError:
@@ -1564,8 +1657,21 @@ def run_url_request(
 
 
 def run_url_mode(parser, args):
-    if args.keys() - URL_ONLY_OPTIONS - URL_DISPLAY_OPTIONS - {"url", "param", "json"}:
+    if (
+        args.keys()
+        - URL_ONLY_OPTIONS
+        - URL_DISPLAY_OPTIONS
+        - {
+            "url",
+            "param",
+            "json",
+            "save_response",
+        }
+    ):
         parser.usage_error("--url accepts only general-purpose request options")
+    snapshots = args.get("save_response", ())
+    if len(snapshots) > 1:
+        parser.usage_error("--save-response may be specified only once")
     if (
         len(args["url"]) != 1
         or args.get("show_body", 0) > 1
@@ -1604,6 +1710,14 @@ def run_url_mode(parser, args):
                     "and cannot be combined with --show-body"
                 )
     method = args.get("method", ("GET",))[0]
+    if snapshots and method != "GET":
+        parser.usage_error("--save-response with --url requires a GET request")
+    if snapshots:
+        for name in URL_SNAPSHOT_REJECTED_OPTIONS:
+            if name in args:
+                parser.usage_error(
+                    f"--save-response cannot be combined with --{name.replace('_', '-')}"
+                )
     timeout = args.get("timeout", (REQUEST_TIMEOUT,))[0]
     if not 0.1 <= timeout <= 60:
         parser.usage_error("--timeout must be between 0.1 and 60 seconds")
@@ -1664,6 +1778,7 @@ def run_url_mode(parser, args):
         depth=depth,
         max_items=max_items,
         headers_only=headers_only,
+        save_response=snapshots[0] if snapshots else None,
     )
 
 
@@ -1934,7 +2049,13 @@ def main(argv=None):
         type=file_path,
         metavar="FILE",
         default=argparse.SUPPRESS,
-        help="Save a response snapshot to a new JSON file (requires --request)",
+        help="Save a response snapshot to a new JSON file: the JSON response of "
+        "a demo --request, or of a --url GET. With --url the response must be "
+        "2xx except 206 with exactly one valid JSON Content-Type field and a "
+        "nonempty JSON body of at most 64 KiB; the complete snapshot must fit "
+        "in 512 KiB and keeps full response values. With --url it cannot be "
+        "combined with other methods, --header, --header-env, --json-path, or "
+        "--headers-only",
     )
     # Keep the existing --save-response abbreviation now that --select exists.
     request_group.add_argument(
@@ -1947,7 +2068,10 @@ def main(argv=None):
     )
     url_group = parser.add_argument_group(
         "General-purpose request options",
-        "Requires --url. Also accepts the shared --param and --json options.",
+        "Requires --url. Also accepts the shared --param and --json options, and "
+        "--save-response for a GET whose response is 2xx except 206 with exactly "
+        "one valid JSON Content-Type field and a nonempty JSON body of at most "
+        "64 KiB.",
     )
     url_group.add_argument(
         "--method",
@@ -2237,7 +2361,7 @@ def main(argv=None):
     if len(snapshots) > 1:
         parser.usage_error("--save-response may be specified only once")
     if snapshots and operation is None:
-        parser.usage_error("--save-response requires --request")
+        parser.usage_error("--save-response requires --request or --url")
     pokeapi_options = {"limit", "offset", "export_json", "inspect"}
     if (openapi is not None or request is not None) and pokeapi_options & args.keys():
         mode = "--request" if request is not None else "--openapi"

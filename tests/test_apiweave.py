@@ -973,10 +973,10 @@ class BannerPresentationTests(unittest.TestCase):
         with patch.object(apiweave, "VERSION", "9.9.9"):
             rebuilt = "".join(text for text, _colour in apiweave._banner_segments())
         self.assertIn("APIWeave v9.9.9", rebuilt)
-        self.assertEqual(apiweave.VERSION, "1.11.0")
-        self.assertIn("APIWeave v1.11.0", apiweave.BANNER)
+        self.assertEqual(apiweave.VERSION, "1.12.0")
+        self.assertIn("APIWeave v1.12.0", apiweave.BANNER)
         self.assertNotIn("1.8.1", apiweave.BANNER)
-        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.11.0\n", ""))
+        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.12.0\n", ""))
 
     def test_readme_banner_example_matches_banner(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
@@ -1232,8 +1232,8 @@ class JsonInspectionTests(unittest.TestCase):
         for value, expected in (
             ({}, "object (0 fields)"),
             ([], "array (0 items)"),
-            ({"key": None}, "object (1 fields)"),
-            ([False], "array (1 items)"),
+            ({"key": None}, "object (1 field)"),
+            ([False], "array (1 item)"),
             ("fixture-secret", "string"),
             ("", "string"),
             (17, "number"),
@@ -1260,8 +1260,8 @@ class JsonInspectionTests(unittest.TestCase):
             'OFFLINE JSON INSPECTION\nSelected path: ""\n'
             "Root: object (2 fields)\n"
             '  "/data": array (2 items)\n'
-            '    "/data/0": object (1 fields)\n'
-            "      ... (depth limit; 1 children not shown)\n"
+            '    "/data/0": object (1 field)\n'
+            "      ... (depth limit; 1 child not shown)\n"
             '    "/data/1": array (0 items)\n'
             '  "/z": null\n',
         )
@@ -1278,10 +1278,10 @@ class JsonInspectionTests(unittest.TestCase):
         }
         for text, expected in (
             ("", "object (7 fields)"),
-            ("/data", "array (1 items)"),
+            ("/data", "array (1 item)"),
             ("/data/0/name", "string"),
             ("/a~1b/~0/", "boolean"),
-            ("/", "object (1 fields)"),
+            ("/", "object (1 field)"),
             ("//", "null"),
             ("/0", "string"),
             ("/01", "array (0 items)"),
@@ -1341,7 +1341,7 @@ class JsonInspectionTests(unittest.TestCase):
         self.assertNotIn('"/tags/10":', stdout)
         self.assertIn("... (item limit; 15 items not shown)", stdout)
         # Object keys are never capped, so key navigation stays complete.
-        self.assertIn('"/meta": object (1 fields)', stdout)
+        self.assertIn('"/meta": object (1 field)', stdout)
         status, stdout, stderr = self.inspect(value, "--max-items", "3")
         self.assertEqual(status, 0, stderr)
         self.assertIn('"/tags/2": number', stdout)
@@ -1354,7 +1354,7 @@ class JsonInspectionTests(unittest.TestCase):
         self.assertNotIn("item limit", stdout)
         status, stdout, _ = self.inspect(list(range(11)))
         self.assertEqual(status, 0)
-        self.assertIn("... (item limit; 1 items not shown)", stdout)
+        self.assertIn("... (item limit; 1 item not shown)", stdout)
         self.assertNotIn('"/10":', stdout)
 
     def test_display_depth_boundaries_and_relative_selection(self):
@@ -1372,7 +1372,7 @@ class JsonInspectionTests(unittest.TestCase):
             value, "--json-path", "/data/0", "--depth", "1"
         )
         self.assertEqual(status, 0)
-        self.assertIn('  "/data/0/child": object (1 fields)\n', stdout)
+        self.assertIn('  "/data/0/child": object (1 field)\n', stdout)
         self.assertNotIn('"/data/0/child/leaf"', stdout)
         self.assertNotIn("fixture-secret", stdout)
 
@@ -1691,7 +1691,7 @@ class JsonInspectionTests(unittest.TestCase):
             XDG_CACHE_HOME=str(self.directory / "cache"),
         )
         for args, expected, message in (
-            (("--version",), 0, "APIWeave 1.11.0"),
+            (("--version",), 0, "APIWeave 1.12.0"),
             (("--help",), 0, "--read-json FILE"),
             (
                 ("--read-json=./" + self.path.name, "--json-path", "/data/0"),
