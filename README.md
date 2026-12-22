@@ -1,4 +1,4 @@
-# APIWeave v1.9.1
+# APIWeave v1.10.0
 
 **API & Web Data Inspection Toolkit**
 
@@ -7,9 +7,10 @@ authorized HTTP and HTTPS endpoints with `--url`. It also inspects local API
 documentation, JSON, HTML, and website metadata, and demonstrates a live API
 request chain with PokéAPI.
 
-The latest published release is [v1.9.0](https://github.com/Jontelicious/apiweave/releases/tag/v1.9.0).
-This checkout adds configurable response limits for v1.9.1. GitHub publication
-of v1.9.1 and permanent Fedora installation are pending.
+The latest published release is [v1.10.0](https://github.com/Jontilicious/apiweave/releases/tag/v1.10.0).
+This checkout matches the published v1.10.0 release, which adds the opt-in
+`--show-headers` response-header inspection on top of the v1.9.1 configurable
+response limits. Permanent Fedora installation is pending.
 
 ![APIWeave v1.8.1 terminal banner](docs/banner.png)
 
@@ -89,12 +90,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.9.1-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.10.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.9.1-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.10.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -133,6 +134,7 @@ example port, or substitute an endpoint you are authorized to contact:
 ```bash
 python apiweave.py --url 'http://127.0.0.1:8080/items' --param page=1
 python apiweave.py --url 'http://127.0.0.1:8080/items' --show-body
+python apiweave.py --url 'http://127.0.0.1:8080/items' --show-headers
 ```
 
 By default, the client sends a GET and shows response metadata. For JSON
@@ -208,7 +210,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.9.1` and exit `0` without network access,
+- `--version`: print `APIWeave 1.10.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -311,7 +313,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.9.1                                    | o
+  o | APIWeave v1.10.0                                   | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -380,6 +382,8 @@ apiweave --url 'http://127.0.0.1:8080/items?active=true' \
   --param 'tag=books' --param 'tag=maps' --header 'Accept: application/json'
 apiweave --url 'http://127.0.0.1:8080/items' --method POST \
   --json '{"name":"example"}' --show-body
+apiweave --url 'http://127.0.0.1:8080/items' --show-headers
+apiweave --url 'http://127.0.0.1:8080/items' --show-headers --show-body
 apiweave --url 'http://127.0.0.1:8080/items/1' --method PATCH \
   --json-file patch.json --header 'Content-Type: application/json-patch+json'
 apiweave --url 'https://localhost:8443/items' --method HEAD \
@@ -466,10 +470,50 @@ display limit are enforced independently of `--max-response-size`.
 `--show-body` exits `1` if formatted JSON exceeds its limit or if a text or
 binary body exceeds the 64 KiB raw display limit. The escaped
 preview of invalid JSON is also limited to bodies of at most 64 KiB.
+
+Add `--show-headers` (once, with `--url` only) to display the headers of the
+final response before any body output. Because redirects are not followed, the
+displayed headers are always the final response received; informational 1xx
+header sections are never shown. Repeated header fields appear as separate
+lines, and fields print in sorted name order for readability. Header order
+carries no security meaning.
+
+Every header name and value is treated as untrusted server input. Control
+characters, ANSI escape sequences, and line breaks render as visible escapes,
+so each header stays on one output line. Each value is capped at 160 displayed
+characters before these escapes and any output-stream encoding adjustments,
+excluding the appended `...` truncation suffix. Because one escaped character
+can occupy several characters, escaping can increase the final displayed
+length. On terminals whose encoding cannot represent a printable character,
+it appears as a backslash escape instead of failing the request.
+
+Recognized sensitive values are fully replaced with `[REDACTED]`. This covers
+credential-like names under the same policy that protects request headers
+(including `Set-Cookie`, `X-Access-Token`, `X-Auth-Token`, and `X-CSRF-Token`),
+the challenge headers `WWW-Authenticate` and `Proxy-Authenticate`, and the
+URI-valued headers `Location`, `Content-Location`, and `Link`. Their field
+names still appear in the header block; only their values are replaced.
+URI-valued headers are redacted whole; their destinations are never followed,
+resolved, or fetched. Redaction is not exhaustive: unrecognized sensitive
+headers can still appear, so treat `--show-headers` output like `--show-body`
+output and keep it away from terminals, logs, and screenshots that untrusted
+people can read. A response whose body fails ingestion or the established
+validation and size checks is rejected with no header block, consistent with
+the existing no-body-output contract. A body that is ingested successfully
+but then fails JSON validation may already have shown its header block.
+
+Response headers are informational metadata about a response. They describe
+what a server returned on one occasion; they are not conclusive evidence about
+security. A missing header does not prove a vulnerability, and a present
+header does not prove a protection. Decide security questions from the
+service's own documentation and verified configuration, not from one observed
+response.
+
 General-purpose responses are never cached or saved as snapshots. The 512 KiB
 snapshot cap still applies to `--save-response`, which is available only with
-fixed demo requests. Redirects are reported without following them or printing
-their `Location` headers. The client sends no retries and never follows links
+fixed demo requests. Redirects are reported without following them, and their
+`Location` headers are never displayed, including under `--show-headers`.
+The client sends no retries and never follows links
 from response bodies.
 
 Exit codes: `0` for a successfully processed 2xx response, `1` for non-2xx
@@ -1167,6 +1211,31 @@ at runtime. Use an isolated environment for installation.
 
 ## Changelog
 
+### v1.10.0
+
+- AW200: add opt-in `--show-headers` for general-purpose `--url` requests. The
+  final response's headers display with repeated fields preserved as separate
+  lines, in a stable sorted order that implies no security meaning.
+- Header names and values render safely: control characters, ANSI escape
+  sequences, and line breaks become visible escapes, values cap at 160
+  displayed characters (excluding the truncation suffix), and characters the
+  output stream cannot encode appear as backslash escapes instead of failing.
+- Conservative whole-value redaction for recognized names only: the request
+  credential-name policy (including `Set-Cookie`, `X-Access-Token`,
+  `X-Auth-Token`, `X-CSRF-Token`), `WWW-Authenticate`, `Proxy-Authenticate`,
+  and the URI-valued `Location`, `Content-Location`, and `Link` headers.
+  Redaction is not exhaustive secret detection; unrecognized sensitive headers
+  can still display escaped.
+- Works with `--show-body` and the existing response ingestion, framing, and
+  size limits; body-read failures suppress the header block, redirects remain
+  unfollowed, and informational 1xx sections are never shown.
+- Established CLI behaviour is preserved: default output is unchanged without
+  the option, legacy `--sh`, `--sho`, `--show`, and `--show-` abbreviations
+  still select `--show-body`, and all option restrictions keep exiting `2`
+  before networking.
+- Independently verified with 192 passing regression tests on CPython 3.14.11
+  and 192 on CPython 3.12.15.
+
 ### v1.9.1
 
 - AW191: raise the `--url` response body limit from 64 KiB to 1 MiB by default.
@@ -1183,6 +1252,12 @@ at runtime. Use an isolated environment for installation.
 
 ## Python compatibility
 
+- AgentVM: v1.10.0 release-candidate verification on CPython 3.14.11 and
+  CPython 3.12.15: 192 passing regression tests on each interpreter; Ruff
+  lint, Ruff formatting, and `git diff --check` passed; the offline wheel
+  build, temporary isolated installation, installed version and help, offline
+  JSON inspection, and installed `--show-headers` verification passed.
+  The release was subsequently published on GitHub.
 - AgentVM: v1.9.0 development and release-candidate verification completed.
   CPython 3.14.11 passed 164 regression tests; CPython 3.12.15 passed 38 request
   tests. AW190-R1 resolved all four response-framing findings, and the independent

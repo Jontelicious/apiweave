@@ -49,6 +49,7 @@ from openapi_reader import (
     inspect_openapi,
     read_local_bytes,
 )
+from openapi_reader import text as safe_text
 from response_snapshot import (
     MAX_SNAPSHOT_BYTES,
     SNAPSHOT_SCHEMA,
@@ -124,6 +125,7 @@ URL_ONLY_OPTIONS = {
     "max_response_size",
     "ca_bundle",
     "show_body",
+    "show_headers",
 }
 MAX_URL_BYTES = 8 * 1024
 MAX_HEADER_BYTES = 16 * 1024
@@ -149,8 +151,18 @@ RESERVED_REQUEST_HEADERS = {
     "transfer-encoding",
     "upgrade",
 }
+# Response-only headers whose values always hide credentials or sensitive
+# destination URLs, including redirect targets. Names covered by
+# credential_header_name (for example set-cookie) are recognized separately.
+SENSITIVE_RESPONSE_HEADERS = {
+    "content-location",
+    "link",
+    "location",
+    "proxy-authenticate",
+    "www-authenticate",
+}
 
-VERSION = "1.9.1"
+VERSION = "1.10.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -1004,6 +1016,15 @@ def credential_like_name(name):
     return name.lower().replace("-", "").replace("_", "") in CREDENTIAL_NAMES
 
 
+# Literal credential-bearing request header names outside CREDENTIAL_NAMES.
+X_CREDENTIAL_NAMES = {"x-access-token", "x-auth-token", "x-csrf-token"}
+
+
+def credential_header_name(name):
+    """One credential-name policy for both request and response headers."""
+    return credential_like_name(name) or name.lower() in X_CREDENTIAL_NAMES
+
+
 def request_json_object(pairs):
     data = {}
     for key, value in pairs:
@@ -1261,11 +1282,7 @@ def url_request_headers(scheme, literal, environment):
                     )
                 if value.startswith(" "):
                     raise ValueError(f"{label} value starts with whitespace")
-            elif credential_like_name(name) or name in {
-                "x-access-token",
-                "x-auth-token",
-                "x-csrf-token",
-            }:
+            elif credential_header_name(name):
                 raise ValueError(
                     f"{label} uses a credential-like name; use --header-env"
                 )
@@ -1307,6 +1324,42 @@ def url_request_json(inline, filename):
     except ValueError:
         raise ValueError(f"{option} must contain valid UTF-8 JSON") from None
     return body
+
+
+def redacted_header_value(name, value):
+    """Redact whole sensitive header values instead of parsing their parts."""
+    if credential_header_name(name) or name.lower() in SENSITIVE_RESPONSE_HEADERS:
+        return "[REDACTED]"
+    return value
+
+
+def show_url_headers(headers, metadata):
+    """Print final-response headers with redaction and terminal-safe escaping.
+
+    Redirects are not followed and informational (1xx) header sections are
+    discarded while reading, so these pairs are always the final response's.
+    Values pass through safe_text, which escapes control characters such as
+    ANSI escapes and line breaks and caps each value's displayed length.
+    """
+    status = f"{metadata.status} {metadata.reason}".rstrip()
+    heading = colour_text("RESPONSE HEADERS", LAVENDER, sys.stdout)
+    lines = [f"{heading} | {status} | informational, not conclusive security evidence"]
+    # Sorted by name for a stable readable order; repeated fields keep their
+    # arrival order because the sort is stable.
+    for name, value in sorted(headers, key=lambda pair: pair[0].lower()):
+        value = redacted_header_value(name, value)
+        lines.append(
+            f"  {safe_text(name, 'header name')}: {safe_text(value, 'header value')}"
+        )
+    # Restricted streams get backslash escapes instead of encode failures,
+    # matching the offline report behaviour. A UnicodeEncodeError here would
+    # otherwise surface as a misleading HTTP transport diagnostic.
+    encoding = sys.stdout.encoding
+    if encoding and encoding.lower() != "utf-8":
+        lines = [
+            line.encode(encoding, "backslashreplace").decode(encoding) for line in lines
+        ]
+    print("\n".join(lines))
 
 
 def display_url_body(body, media_type, show_body):
@@ -1367,6 +1420,7 @@ def run_url_request(
     timeout,
     ca_bundle,
     show_body,
+    show_headers,
     max_response_bytes,
 ):
     if target.scheme == "https":
@@ -1396,6 +1450,9 @@ def run_url_request(
             with connection.getresponse() as response:
                 status = response.status
                 successful = 200 <= status < 300
+                # getheaders() returns (name, value) pairs with repeats kept,
+                # unlike a plain dict collapse.
+                final_headers = response.getheaders() if show_headers else None
                 response_body = None
                 try:
                     if method == "HEAD" or status in (204, 205, 304):
@@ -1420,6 +1477,8 @@ def run_url_request(
                             else ""
                         )
                         report("[ERROR]", f"Request returned HTTP {status}.{note}", RED)
+        if show_headers:
+            show_url_headers(final_headers, metadata)
         display_url_body(response_body, metadata.media_type, show_body)
     except ResponseError as error:
         message = str(error)
@@ -1444,6 +1503,7 @@ def run_url_mode(parser, args):
     if (
         len(args["url"]) != 1
         or args.get("show_body", 0) > 1
+        or args.get("show_headers", 0) > 1
         or any(
             len(args.get(name, ())) > 1
             for name in (
@@ -1500,6 +1560,7 @@ def run_url_mode(parser, args):
         timeout=timeout,
         ca_bundle=ca_bundle,
         show_body=bool(args.get("show_body")),
+        show_headers=bool(args.get("show_headers")),
         max_response_bytes=max_response_mib * MIB,
     )
 
@@ -1830,6 +1891,25 @@ def main(argv=None):
         action="count",
         default=argparse.SUPPRESS,
         help="Display the escaped response body, which may contain sensitive data",
+    )
+    url_group.add_argument(
+        "--show-headers",
+        action="count",
+        default=argparse.SUPPRESS,
+        help="Display final-response headers with recognized sensitive "
+        "and URI values redacted",
+    )
+    # Keep the established --show-body abbreviations now that --show-headers
+    # would otherwise make them ambiguous prefixes.
+    url_group.add_argument(
+        "--sh",
+        "--sho",
+        "--show",
+        "--show-",
+        dest="show_body",
+        action="count",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     pokeapi_group = parser.add_argument_group("PokéAPI options")
     pokeapi_group.add_argument(

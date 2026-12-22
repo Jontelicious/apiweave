@@ -8,7 +8,7 @@ import subprocess
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -536,6 +536,225 @@ class URLRequestTests(unittest.TestCase):
             self.assertEqual((code, stdout), (1, ""))
             self.assertIn("Formatted JSON exceeds the 512 KiB limit.", stderr)
 
+    def test_show_headers_redacts_escapes_and_orders_final_response(self):
+        payload = b'{"value":"fixture-body-value"}'
+        final = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"X-Fixture: one\r\nX-Fixture: two\r\n"
+            b"Set-Cookie: session=fixture-secret\r\n"
+            b"SeT-CoOkIe: fixture-secret\r\n"
+            b"WWW-Authenticate: Bearer fixture-secret\r\n"
+            b"Proxy-Authenticate: Basic fixture-secret\r\n"
+            b"X-Access-Token: fixture-secret\r\n"
+            b"x-csrf-token: fixture-secret\r\n"
+            b"X-Unsafe: \x1b[31m\x07bad\r\n"
+            b"X-Folded: first\r\n\tsecond\r\n"
+            b"X-Long: " + b"x" * 200 + b"\r\n"
+            b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
+        )
+        with loopback_server() as (server, url):
+            server.raw_responses["/headers"] = final
+            code, stdout, stderr = run_cli("--url", url + "/headers", "--show-headers")
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("RESPONSE HEADERS | 200 OK", stdout)
+            for shown in (
+                "Content-Type: application/json",
+                "X-Fixture: one",
+                "X-Fixture: two",
+                "Set-Cookie: [REDACTED]",
+                "SeT-CoOkIe: [REDACTED]",
+                "Proxy-Authenticate: [REDACTED]",
+                "WWW-Authenticate: [REDACTED]",
+                "X-Access-Token: [REDACTED]",
+                "x-csrf-token: [REDACTED]",
+                r"X-Unsafe: \x1b[31m\x07bad",
+                "X-Long: " + "x" * 160 + "...",
+                "Root: object",
+            ):
+                self.assertIn(shown, stdout)
+            # The folded header renders on one safe output line; the exact
+            # wire folding sequence is not assumed to survive header parsing.
+            folded = next(
+                line for line in stdout.split("\n") if line.startswith("  X-Folded:")
+            )
+            self.assertIn("first", folded)
+            self.assertIn("second", folded)
+            # Sorted by name; repeated X-Fixture keeps arrival order (stable sort).
+            order = [
+                "Content-Type: application/json",
+                "Proxy-Authenticate: [REDACTED]",
+                "Set-Cookie: [REDACTED]",
+                "WWW-Authenticate: [REDACTED]",
+                "X-Access-Token: [REDACTED]",
+                "x-csrf-token: [REDACTED]",
+                "X-Fixture: one",
+                "X-Fixture: two",
+                "X-Folded:",
+                "X-Long: " + "x" * 160,
+                r"X-Unsafe: \x1b[31m",
+            ]
+            positions = [stdout.index("  " + shown) for shown in order]
+            self.assertEqual(positions, sorted(positions))
+            # Redaction and escaping happen before anything is emitted.
+            self.assertNotIn("fixture-secret", stdout + stderr)
+            for unsafe in ("\x1b", "\x07", "\t", "\r"):
+                self.assertNotIn(unsafe, stdout)
+            # Headers precede the default bounded structure report.
+            self.assertLess(
+                stdout.index("RESPONSE HEADERS"), stdout.index("Root: object")
+            )
+
+            code, stdout, stderr = run_cli("--url", url + "/headers")
+            self.assertEqual(code, 0, stderr)
+            self.assertNotIn("RESPONSE HEADERS", stdout)
+            self.assertNotIn("Set-Cookie", stdout)
+            self.assertIn("Root: object", stdout)
+
+            code, stdout, stderr = run_cli(
+                "--url", url + "/headers", "--show-headers", "--show-body"
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn('"value": "fixture-body-value"', stdout)
+            self.assertLess(
+                stdout.index("RESPONSE HEADERS"),
+                stdout.index('"value": "fixture-body-value"'),
+            )
+
+    def test_show_headers_report_only_the_final_response(self):
+        early = b"HTTP/1.1 103 Early Hints\r\nLink: </fixture>\r\n\r\n"
+        payload = b'{"value":"fixture-body-value"}'
+        final = (
+            b"HTTP/1.1 200 OK\r\nX-Final: fixture-final\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
+        )
+        with loopback_server() as (server, url):
+            server.raw_responses["/interim"] = early + final
+            code, stdout, stderr = run_cli("--url", url + "/interim", "--show-headers")
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("X-Final: fixture-final", stdout)
+            self.assertNotIn("Link:", stdout)
+
+    def test_show_headers_on_http_error_and_redirect(self):
+        with loopback_server() as (server, url), loopback_server() as (other, redirect):
+            server.redirect_to = redirect + "/?token=fixture-redirect"
+            code, stdout, stderr = run_cli("--url", url + "/missing", "--show-headers")
+            self.assertEqual(code, 1)
+            self.assertIn("RESPONSE HEADERS | 404 Not Found", stdout)
+            self.assertIn("Content-Type: application/problem+json", stdout)
+            self.assertIn("Request returned HTTP 404", stderr)
+            code, stdout, stderr = run_cli("--url", url + "/redirect", "--show-headers")
+            self.assertEqual(code, 1)
+            self.assertIn("RESPONSE HEADERS | 302 Found", stdout)
+            self.assertIn("Location: [REDACTED]", stdout)
+            self.assertIn("Redirects are not followed", stderr)
+            self.assertNotIn("fixture-redirect", stdout + stderr)
+            self.assertEqual(other.requests, [])
+            server.raw_responses["/declared-oversize"] = (
+                b"HTTP/1.1 200 OK\r\nX-Fixture: fixture-value\r\n"
+                b"Content-Length: 1048577\r\n\r\n"
+            )
+            code, stdout, stderr = run_cli(
+                "--url", url + "/declared-oversize", "--show-headers"
+            )
+            # Body-read failures suppress the header block like body output.
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("Response body exceeds the 1 MiB limit.", stderr)
+
+    def test_show_headers_redacts_uri_valued_headers(self):
+        payload = b'{"value":"fixture-body-value"}'
+        wire = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Location: https://fixture.example/d?token=fixture-secret"
+            b"&sig=fixture-signature\r\n"
+            b"Content-Location: https://admin:fixture-password@fixture.example\r\n"
+            b'Link: </next?page=2&sig=fixture-signature>; rel="next"\r\n'
+            b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
+        )
+        with loopback_server() as (server, url):
+            server.raw_responses["/uris"] = wire
+            code, stdout, stderr = run_cli("--url", url + "/uris", "--show-headers")
+            self.assertEqual(code, 0, stderr)
+            for shown in (
+                "Location: [REDACTED]",
+                "Content-Location: [REDACTED]",
+                "Link: [REDACTED]",
+            ):
+                self.assertIn(shown, stdout)
+            for secret in (
+                "fixture-secret",
+                "fixture-signature",
+                "fixture-password",
+                "admin:",
+                "https://fixture.example",
+            ):
+                self.assertNotIn(secret, stdout + stderr)
+
+    def test_legacy_show_body_abbreviations_resolve_to_show_body(self):
+        payload = b'{"value":"fixture-body-value"}'
+        wire = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
+        )
+        with loopback_server() as (server, url):
+            server.raw_responses["/legacy"] = wire
+            for spelling in ("--sh", "--sho", "--show", "--show-"):
+                with self.subTest(spelling=spelling):
+                    code, stdout, stderr = run_cli("--url", url + "/legacy", spelling)
+                    self.assertEqual(code, 0, stderr)
+                    self.assertIn('"value": "fixture-body-value"', stdout)
+                    self.assertNotIn("RESPONSE HEADERS", stdout)
+            for args in (
+                ("--sh", "--sho"),
+                ("--show", "--show-body"),
+                ("--show-", "--show"),
+            ):
+                with self.subTest(args=args):
+                    code, stdout, stderr = run_cli("--url", url + "/legacy", *args)
+                    self.assertEqual((code, stdout), (2, ""))
+            code, stdout, stderr = run_cli("--url", url + "/legacy", "--show-headers")
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("RESPONSE HEADERS", stdout)
+            self.assertNotIn('"value": "fixture-body-value"', stdout)
+
+    def test_show_headers_escapes_characters_the_stream_cannot_encode(self):
+        wire = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            b"X-Locale: caf\xc3\xa9\r\n"
+            b"Content-Length: 0\r\n\r\n"
+        )
+        with loopback_server() as (server, url):
+            server.raw_responses["/locale"] = wire
+            buffer = BytesIO()
+            stream = TextIOWrapper(buffer, encoding="ascii", errors="strict")
+            stderr = StringIO()
+            with redirect_stdout(stream), redirect_stderr(stderr):
+                code = apiweave.main(("--url", url + "/locale", "--show-headers"))
+            self.assertEqual(code, 0, stderr.getvalue())
+            stream.flush()
+            text = buffer.getvalue().decode("ascii")
+            self.assertIn(r"X-Locale: caf\xc3\xa9", text)
+            self.assertNotIn("transport failed", stderr.getvalue())
+
+    def test_header_renderer_escapes_control_characters_exactly(self):
+        metadata = apiweave.ResponseMetadata(
+            source="HTTP", method="GET", status=200, reason="OK"
+        )
+        output = StringIO()
+        with redirect_stdout(output):
+            apiweave.show_url_headers(
+                [("X-Folded", "first\r\n\tsecond"), ("X-Unsafe", "\x1b[31m\x07")],
+                metadata,
+            )
+        lines = output.getvalue().split("\n")
+        self.assertIn("RESPONSE HEADERS | 200 OK", lines[0])
+        # Exact control-character escaping at the rendering boundary.
+        self.assertIn(r"  X-Folded: first\r\n\tsecond", lines)
+        self.assertIn(r"  X-Unsafe: \x1b[31m\x07", lines)
+        for line in lines:
+            for unsafe in ("\r", "\x1b", "\x07", "\t"):
+                self.assertNotIn(unsafe, line)
+
     def test_invalid_length_and_truncated_chunked_bodies(self):
         prefix = b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
         with loopback_server() as (server, url):
@@ -706,6 +925,9 @@ class URLRequestTests(unittest.TestCase):
                 post + ("--json", "1e9999"),
                 post + ("--json", "NaN"),
                 post + ("--json", "[" * 514 + "null" + "]" * 514),
+                ("--show-headers",),
+                http + ("--show-headers", "--show-headers"),
+                ("--request", "postman-echo", "--show-headers"),
             )
             for args in cases:
                 with self.subTest(option=args[-2] if len(args) > 1 else args[0]):
