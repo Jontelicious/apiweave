@@ -973,10 +973,10 @@ class BannerPresentationTests(unittest.TestCase):
         with patch.object(apiweave, "VERSION", "9.9.9"):
             rebuilt = "".join(text for text, _colour in apiweave._banner_segments())
         self.assertIn("APIWeave v9.9.9", rebuilt)
-        self.assertEqual(apiweave.VERSION, "1.10.0")
-        self.assertIn("APIWeave v1.10.0", apiweave.BANNER)
+        self.assertEqual(apiweave.VERSION, "1.11.0")
+        self.assertIn("APIWeave v1.11.0", apiweave.BANNER)
         self.assertNotIn("1.8.1", apiweave.BANNER)
-        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.10.0\n", ""))
+        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.11.0\n", ""))
 
     def test_readme_banner_example_matches_banner(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
@@ -1074,8 +1074,10 @@ class JsonResourceBudgetTests(unittest.TestCase):
             status, stdout, stderr = run_cli("--read-json", str(path))
             self.assertEqual(status, 0, stderr)
             self.assertIn(f"Root: array ({count} items)", stdout)
-            # The structural report still applies its own independent truncation.
-            self.assertIn("Report truncated at 256 KiB", stdout)
+            # Arrays render compactly: the report stays well under its own limit.
+            self.assertIn(f"... (item limit; {count - 10} items not shown)", stdout)
+            self.assertNotIn("Report truncated at 256 KiB", stdout)
+            self.assertNotIn('"/10":', stdout)
             self.assertLessEqual(len(stdout.encode("utf-8")), 256 * 1024)
 
     def test_formatted_size_matches_actual_bytes(self):
@@ -1329,6 +1331,31 @@ class JsonInspectionTests(unittest.TestCase):
                 )
                 self.assertEqual((status, stdout), (1, ""))
                 self.assertIn("JSON Pointer does not resolve", stderr)
+
+    def test_array_compaction_and_max_items(self):
+        value = {"tags": list(range(25)), "meta": {"ids": list(range(3))}}
+        status, stdout, stderr = self.inspect(value)
+        self.assertEqual(status, 0, stderr)
+        self.assertIn('"/tags": array (25 items)', stdout)
+        self.assertIn('"/tags/9": number', stdout)
+        self.assertNotIn('"/tags/10":', stdout)
+        self.assertIn("... (item limit; 15 items not shown)", stdout)
+        # Object keys are never capped, so key navigation stays complete.
+        self.assertIn('"/meta": object (1 fields)', stdout)
+        status, stdout, stderr = self.inspect(value, "--max-items", "3")
+        self.assertEqual(status, 0, stderr)
+        self.assertIn('"/tags/2": number', stdout)
+        self.assertNotIn('"/tags/3":', stdout)
+        self.assertIn("... (item limit; 22 items not shown)", stdout)
+        # Exact boundary: the limit is inclusive and adds no omission line.
+        status, stdout, _ = self.inspect(list(range(10)))
+        self.assertEqual(status, 0)
+        self.assertIn('"/9": number', stdout)
+        self.assertNotIn("item limit", stdout)
+        status, stdout, _ = self.inspect(list(range(11)))
+        self.assertEqual(status, 0)
+        self.assertIn("... (item limit; 1 items not shown)", stdout)
+        self.assertNotIn('"/10":', stdout)
 
     def test_display_depth_boundaries_and_relative_selection(self):
         value = {"data": [{"child": {"leaf": "fixture-secret"}}], "empty": []}
@@ -1664,7 +1691,7 @@ class JsonInspectionTests(unittest.TestCase):
             XDG_CACHE_HOME=str(self.directory / "cache"),
         )
         for args, expected, message in (
-            (("--version",), 0, "APIWeave 1.10.0"),
+            (("--version",), 0, "APIWeave 1.11.0"),
             (("--help",), 0, "--read-json FILE"),
             (
                 ("--read-json=./" + self.path.name, "--json-path", "/data/0"),
@@ -2326,8 +2353,9 @@ class JsonComparisonTests(unittest.TestCase):
         self.assertEqual((status, stderr), (0, ""))
         for text in (
             "--compare-json BEFORE AFTER",
-            "requires --read-json, --read-response, or --compare-json",
-            "requires --read-json or --read-response",
+            "requires --read-json, --read-response, --compare-json, or --url",
+            "requires --read-json, --read-response, or --url",
+            "--max-items N",
         ):
             # Help wrapping can split a phrase across lines; compare on one line.
             self.assertIn(text, " ".join(stdout.split()))
@@ -3658,6 +3686,28 @@ class ExistingModeTests(unittest.TestCase):
                 result = run_cli(alias, *args)
                 self.assertEqual(result[0], 0, result[2])
                 self.assertEqual(result, run_cli(full, *args))
+
+    def test_size_limit_prefixes_match_canonical_option(self):
+        # --max-items must not steal the historical --max-response-size
+        # prefixes --ma, --max and --max-.
+        url = ("--url", "http://127.0.0.1:1/fixture")
+        for alias, full in (
+            ("--ma", "--max-response-size"),
+            ("--max", "--max-response-size"),
+            ("--max-", "--max-response-size"),
+        ):
+            with self.subTest(alias=alias):
+                calls = []
+                for spelling in (alias, full):
+                    with patch("apiweave.run_url_request", return_value=0) as run:
+                        status, stdout, stderr = run_cli(*url, spelling, "4")
+                        self.assertEqual((status, stdout), (0, ""), stderr)
+                        run.assert_called_once()
+                        calls.append(run.call_args)
+                self.assertEqual(calls[0], calls[1])
+                self.assertEqual(
+                    calls[0].kwargs["max_response_bytes"], 4 * apiweave.MIB
+                )
 
     def test_pokeapi_default_dispatch_and_limit_abbreviation(self):
         for args, limit in (((), 1), (("--lim", "2"), 2)):

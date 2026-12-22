@@ -15,6 +15,7 @@ from openapi_reader import (
 SNAPSHOT_SCHEMA = "apiweave-response-v1"
 MAX_SNAPSHOT_BYTES = 512 * 1024
 MAX_RESPONSE_DEPTH = 512
+DEFAULT_MAX_ITEMS = 10
 TRUNCATION_NOTICE = "Report truncated at 256 KiB; results are incomplete."
 METADATA_FIELDS = (
     "source",
@@ -265,7 +266,7 @@ def bounded_pointer(path, limit):
 _LINE_SLACK = 64
 
 
-def describe_structure(value, path=(), depth=2, level=0):
+def describe_structure(value, path=(), depth=2, level=0, max_items=DEFAULT_MAX_ITEMS):
     """Yield types and sizes only, with depth measured from the selected root."""
     if level == 0:
         selected = bounded_pointer(path, MAX_REPORT_BYTES - 1 - len("Selected path: "))
@@ -290,20 +291,34 @@ def describe_structure(value, path=(), depth=2, level=0):
     if level == depth:
         yield f"{'  ' * (level + 1)}... (depth limit; {len(value)} children not shown)"
         return
+    if kind == "array" and len(value) > max_items:
+        # Only arrays are capped, so object keys stay complete for navigation.
+        for index in range(max_items):
+            yield from describe_structure(
+                value[index], (*path, index), depth, level + 1, max_items
+            )
+        yield (
+            f"{'  ' * (level + 1)}"
+            f"... (item limit; {len(value) - max_items} items not shown)"
+        )
+        return
     children = (
         ((key, value[key]) for key in sorted(value))
         if kind == "object"
         else enumerate(value)
     )
     for key, child in children:
-        yield from describe_structure(child, (*path, key), depth, level + 1)
+        yield from describe_structure(child, (*path, key), depth, level + 1, max_items)
 
 
-def json_report(value, path=(), depth=2):
+def json_report(value, path=(), depth=2, max_items=DEFAULT_MAX_ITEMS):
     """Build a bounded structural report without exposing scalar contents."""
     selected = resolve_pointer(value, path)
     return bounded_join(
-        chain(("OFFLINE JSON INSPECTION",), describe_structure(selected, path, depth)),
+        chain(
+            ("OFFLINE JSON INSPECTION",),
+            describe_structure(selected, path, depth, max_items=max_items),
+        ),
         "\n",
         limit=MAX_REPORT_BYTES - 1,
         notice=TRUNCATION_NOTICE,
@@ -442,15 +457,20 @@ def report_lines(before, after, *, structure=None):
         yield from differences
 
 
-def snapshot_report(before, after=None, *, path=None, depth=None):
+def snapshot_report(before, after=None, *, path=None, depth=None, max_items=None):
     """Resolve the selection before rendering a byte-limited snapshot report."""
     structure = None
-    if after is None and (path is not None or depth is not None):
+    if after is None and (
+        path is not None or depth is not None or max_items is not None
+    ):
         selected_path = () if path is None else path
         # Metadata can exhaust the report budget before any structure is shown.
         selected = resolve_pointer(before["response"], selected_path)
         structure = describe_structure(
-            selected, selected_path, 2 if depth is None else depth
+            selected,
+            selected_path,
+            2 if depth is None else depth,
+            max_items=DEFAULT_MAX_ITEMS if max_items is None else max_items,
         )
     return bounded_join(
         report_lines(before, after, structure=structure),

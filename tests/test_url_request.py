@@ -68,6 +68,18 @@ class FixtureHandler(BaseHTTPRequestHandler):
             content_type = "text/plain\x1b[31m"
         elif target.path == "/binary":
             content_type, payload = "application/octet-stream", b"\x00\xff"
+        elif target.path == "/many-items":
+            payload = json.dumps(
+                {"moves": [{"name": f"fixture-move-{i}"} for i in range(25)]}
+            ).encode("ascii")
+        elif target.path == "/matrix":
+            payload = json.dumps(
+                {"matrix": [list(range(12)), list(range(12, 24))]}
+            ).encode("ascii")
+        elif target.path == "/ten":
+            payload = json.dumps(list(range(10))).encode("ascii")
+        elif target.path == "/eleven":
+            payload = json.dumps(list(range(11))).encode("ascii")
 
         self.send_response_only(status, "fixture-reason\x1b[31m")
         self.send_header("Content-Type", content_type)
@@ -690,6 +702,280 @@ class URLRequestTests(unittest.TestCase):
             ):
                 self.assertNotIn(secret, stdout + stderr)
 
+    def test_headers_only_displays_headers_without_body_output(self):
+        payload = b'{"value":"fixture-body-value"}'
+        wire = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Set-Cookie: session=fixture-secret\r\n"
+            b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload
+        )
+        with loopback_server() as (server, url):
+            server.raw_responses["/headers-only"] = wire
+            code, stdout, stderr = run_cli(
+                "--url", url + "/headers-only", "--headers-only"
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("RESPONSE HEADERS | 200 OK", stdout)
+            self.assertIn("Set-Cookie: [REDACTED]", stdout)
+            self.assertIn("Content-Type: application/json", stdout)
+            self.assertIn("GET | 200 OK | application/json", stderr)
+            # The body is still ingested in full: presentation only.
+            self.assertIn(f"{len(payload)} B decoded", stderr)
+            self.assertNotIn("Root:", stdout)
+            self.assertNotIn("Selected path:", stdout)
+            self.assertNotIn("fixture-body-value", stdout)
+            self.assertNotIn("fixture-secret", stdout + stderr)
+            # The request stays a GET; --headers-only never switches to HEAD.
+            self.assertEqual(server.requests[0][0], "GET")
+
+    def test_headers_only_preserves_response_size_enforcement(self):
+        with loopback_server() as (server, url):
+            server.raw_responses["/declared-oversize"] = (
+                b"HTTP/1.1 200 OK\r\nX-Fixture: fixture-value\r\n"
+                b"Content-Length: 1048577\r\n\r\n"
+            )
+            code, stdout, stderr = run_cli(
+                "--url", url + "/declared-oversize", "--headers-only"
+            )
+            # Header-only output never bypasses body ingestion limits.
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("Response body exceeds the 1 MiB limit.", stderr)
+
+    def test_headers_only_still_validates_json(self):
+        prefix = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Connection: close\r\n"
+        )
+        valid = b'{"value":"fixture-body-value"}'
+        malformed = b'{"value":'
+        deep = b"[" * 600 + b"0" + b"]" * 600
+        with loopback_server() as (server, url):
+            for label, body, status in (
+                ("valid", valid, 0),
+                ("malformed", malformed, 1),
+                ("deep", deep, 1),
+            ):
+                with self.subTest(label=label):
+                    server.raw_responses[f"/{label}"] = (
+                        prefix
+                        + b"Content-Length: "
+                        + str(len(body)).encode()
+                        + b"\r\n\r\n"
+                        + body
+                    )
+                    # Ordinary inspection defines the exit contract.
+                    plain_code, _, _ = run_cli("--url", url + f"/{label}")
+                    self.assertEqual(plain_code, status)
+                    code, stdout, stderr = run_cli(
+                        "--url", url + f"/{label}", "--headers-only"
+                    )
+                    # Header-only output matches that contract and suppresses
+                    # every form of body display.
+                    self.assertEqual(code, status, stderr)
+                    self.assertIn("RESPONSE HEADERS | 200 OK", stdout)
+                    self.assertNotIn("Root:", stdout)
+                    self.assertNotIn("Selected path:", stdout)
+                    self.assertNotIn("fixture-body-value", stdout)
+                    if status:
+                        self.assertIn(
+                            "Response contained invalid or unsupported JSON.", stderr
+                        )
+            # Non-JSON and empty responses keep their ordinary handling.
+            for path in ("/text-controls", "/empty"):
+                with self.subTest(path=path):
+                    code, stdout, stderr = run_cli(
+                        "--url", url + path, "--headers-only"
+                    )
+                    self.assertEqual(code, 0, stderr)
+                    self.assertIn("RESPONSE HEADERS | 200 OK", stdout)
+                    self.assertNotIn("Root:", stdout)
+
+    def test_url_json_path_selection_depth_and_errors(self):
+        payload = json.dumps(
+            {"moves": [{"name": f"fixture-move-{i}"} for i in range(25)]}
+        ).encode("ascii")
+        wire = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Connection: close\r\nContent-Length: "
+            + str(len(payload)).encode()
+            + b"\r\n\r\n"
+        )
+        with loopback_server() as (server, url):
+            server.raw_responses["/many"] = wire + payload
+            for options, status, markers in (
+                (
+                    ("--json-path", ""),
+                    0,
+                    ('Selected path: ""', "Root: object (1 fields)"),
+                ),
+                (
+                    ("--json-path", "/moves"),
+                    0,
+                    ('Selected path: "/moves"', "Root: array (25 items)"),
+                ),
+                (
+                    ("--json-path", "/moves/24"),
+                    0,
+                    ('Selected path: "/moves/24"', "Root: object (1 fields)"),
+                ),
+                (
+                    ("--json-path", "/moves", "--depth", "0"),
+                    0,
+                    (
+                        "Root: array (25 items)",
+                        "... (depth limit; 25 children not shown)",
+                    ),
+                ),
+                (
+                    ("--json-path", "/moves/25"),
+                    1,
+                    ("JSON Pointer does not resolve in this document.",),
+                ),
+                (
+                    ("--json-path", "/missing"),
+                    1,
+                    ("JSON Pointer does not resolve in this document.",),
+                ),
+            ):
+                with self.subTest(options=options):
+                    code, stdout, stderr = run_cli("--url", url + "/many", *options)
+                    self.assertEqual(code, status, stderr)
+                    target = stderr if status else stdout
+                    if status:
+                        self.assertEqual(stdout, "")
+                    for marker in markers:
+                        self.assertIn(marker, target)
+                    self.assertNotIn("fixture-move", stdout + stderr)
+            # --show-body renders the selected value, not the whole document.
+            code, stdout, stderr = run_cli(
+                "--url", url + "/many", "--json-path", "/moves/0/name", "--show-body"
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(stdout, '"fixture-move-0"\n')
+            # Navigation of non-JSON and empty bodies is rejected, not a success.
+            code, stdout, stderr = run_cli(
+                "--url", url + "/text-controls", "--json-path", ""
+            )
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("JSON navigation requires a JSON response.", stderr)
+            code, stdout, stderr = run_cli(
+                "--url", url + "/many", "--method", "HEAD", "--json-path", ""
+            )
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("JSON navigation requires a JSON response.", stderr)
+
+    def test_compact_array_rendering_and_max_items_boundaries(self):
+        def response(payload):
+            return (
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Connection: close\r\nContent-Length: "
+                + str(len(payload)).encode()
+                + b"\r\n\r\n"
+                + payload
+            )
+
+        matrix = json.dumps({"matrix": [list(range(12)), list(range(12, 24))]}).encode(
+            "ascii"
+        )
+        with loopback_server() as (server, url):
+            server.raw_responses.update(
+                {
+                    "/ten": response(json.dumps(list(range(10))).encode("ascii")),
+                    "/eleven": response(json.dumps(list(range(11))).encode("ascii")),
+                    "/matrix": response(matrix),
+                }
+            )
+            cases = (
+                ("/ten", (), ('"/9": number',), ("item limit",)),
+                (
+                    "/eleven",
+                    (),
+                    ('"/9": number', "... (item limit; 1 items not shown)"),
+                    ('"/10":',),
+                ),
+                (
+                    "/eleven",
+                    ("--max-items", "1"),
+                    ('"/0": number', "... (item limit; 10 items not shown)"),
+                    ('"/1":',),
+                ),
+                ("/eleven", ("--max-items", "11"), ('"/10": number',), ("item limit",)),
+                (
+                    "/matrix",
+                    ("--depth", "3"),
+                    ('"/matrix/0/9": number', "... (item limit; 2 items not shown)"),
+                    ('"/matrix/0/10":',),
+                ),
+            )
+            for path, options, shown, hidden in cases:
+                with self.subTest(path=path, options=options):
+                    code, stdout, stderr = run_cli("--url", url + path, *options)
+                    self.assertEqual(code, 0, stderr)
+                    for marker in shown:
+                        self.assertIn(marker, stdout)
+                    for marker in hidden:
+                        self.assertNotIn(marker, stdout)
+            # Each nested array is capped independently.
+            code, stdout, stderr = run_cli("--url", url + "/matrix", "--depth", "3")
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(stdout.count("item limit; 2 items not shown"), 2)
+
+    def test_json_path_suppresses_raw_body_fallback_on_invalid_json(self):
+        # Malformed JSON whose unselected "private" member must not leak.
+        malformed = b'{"public": "fixture-public", "private": "fixture-secret"'
+        # Over-deep JSON is also a JSON-validation failure after parsing.
+        deep = b"[" * 600 + b'"fixture-secret"' + b"]" * 600
+        with loopback_server() as (server, url):
+            for label, body in (("invalid", malformed), ("deep", deep)):
+                wire = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Connection: close\r\nContent-Length: "
+                    + str(len(body)).encode()
+                    + b"\r\n\r\n"
+                    + body
+                )
+                server.raw_responses[f"/{label}"] = wire
+                for pointer in ("/public", ""):
+                    with self.subTest(label=label, pointer=pointer):
+                        code, stdout, stderr = run_cli(
+                            "--url",
+                            url + f"/{label}",
+                            "--json-path",
+                            pointer,
+                            "--show-body",
+                        )
+                        self.assertEqual((code, stdout), (1, ""), stderr)
+                        self.assertIn(
+                            "Response contained invalid or unsupported JSON.", stderr
+                        )
+                        self.assertNotIn("fixture-secret", stdout + stderr)
+                        self.assertNotIn("fixture-public", stdout + stderr)
+            # Without a pointer, --show-body keeps its established fallback.
+            code, stdout, stderr = run_cli("--url", url + "/invalid", "--show-body")
+            self.assertEqual(code, 1)
+            self.assertIn("fixture-public", stdout)
+            self.assertIn("fixture-secret", stdout)
+            self.assertIn("Response contained invalid or unsupported JSON.", stderr)
+
+    def test_max_response_size_prefix_aliases_resolve_to_the_size_limit(self):
+        # --max-items made --ma, --max and --max- ambiguous; the hidden
+        # aliases restore their established --max-response-size meaning.
+        oversized = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Connection: close\r\nContent-Length: 1048577\r\n\r\n"
+        )
+        with loopback_server() as (server, url):
+            server.raw_responses["/"] = oversized
+            for alias in ("--ma", "--max", "--max-"):
+                with self.subTest(alias=alias):
+                    code, stdout, stderr = run_cli("--url", url, alias, "1")
+                    self.assertEqual((code, stdout), (1, ""), stderr)
+                    self.assertIn("Response body exceeds the 1 MiB limit.", stderr)
+            # Canonical --max-items keeps its own meaning on the same wire.
+            code, stdout, stderr = run_cli("--url", url, "--max-items", "10")
+            self.assertEqual(code, 1, stderr)
+            self.assertIn("Response body exceeds the 1 MiB limit.", stderr)
+
     def test_legacy_show_body_abbreviations_resolve_to_show_body(self):
         payload = b'{"value":"fixture-body-value"}'
         wire = (
@@ -817,7 +1103,7 @@ class URLRequestTests(unittest.TestCase):
                     "",
                     "Formatted JSON exceeds the 512 KiB limit.",
                 ),
-                (array, json_type, (), "Report truncated at 256 KiB", None),
+                (array, json_type, (), "item limit; 19991 items not shown", None),
                 (too_deep, json_type, (), "", invalid_json),
                 (large_raw, json_type, show, "", invalid_json),
                 (large_raw, b"text/plain", show, "", raw_limit),
@@ -928,6 +1214,31 @@ class URLRequestTests(unittest.TestCase):
                 ("--show-headers",),
                 http + ("--show-headers", "--show-headers"),
                 ("--request", "postman-echo", "--show-headers"),
+                ("--headers-only",),
+                http + ("--headers-only", "--show-body"),
+                http + ("--headers-only", "--show-headers"),
+                http + ("--headers-only", "--json-path", ""),
+                http + ("--headers-only", "--depth", "1"),
+                http + ("--headers-only", "--max-items", "5"),
+                http + ("--headers-only", "--headers-only"),
+                http + ("--json-path", "no-slash"),
+                http + ("--json-path", "", "--json-path", "/x"),
+                http + ("--depth", "11"),
+                http + ("--depth", "1", "--depth", "2"),
+                http + ("--max-items", "0"),
+                http + ("--max-items", "1001"),
+                http + ("--max-items", "5", "--max-items", "6"),
+                ("--max-items", "5"),
+                ("--json-path", ""),
+                ("--depth", "1"),
+                ("--request", "postman-echo", "--max-items", "5"),
+                http + ("--show-body", "--depth", "0"),
+                http + ("--show-body", "--depth", "2"),
+                http + ("--sh", "--depth", "1"),
+                http + ("--show-body", "--max-items", "10"),
+                http + ("--show-body", "--max-items", "1000"),
+                http + ("--max", "1", "--max-response-size", "4"),
+                http + ("--ma", "1", "--max", "4"),
             )
             for args in cases:
                 with self.subTest(option=args[-2] if len(args) > 1 else args[0]):

@@ -51,6 +51,7 @@ from openapi_reader import (
 )
 from openapi_reader import text as safe_text
 from response_snapshot import (
+    DEFAULT_MAX_ITEMS,
     MAX_SNAPSHOT_BYTES,
     SNAPSHOT_SCHEMA,
     TRUNCATION_NOTICE,
@@ -64,6 +65,7 @@ from response_snapshot import (
     load_json,
     load_snapshot,
     parse_pointer,
+    resolve_pointer,
     snapshot_report,
 )
 
@@ -126,7 +128,11 @@ URL_ONLY_OPTIONS = {
     "ca_bundle",
     "show_body",
     "show_headers",
+    "headers_only",
 }
+# Shared JSON display options that --url accepts alongside the offline modes.
+URL_DISPLAY_OPTIONS = {"json_path", "depth", "max_items"}
+MAX_DISPLAY_ITEMS = 1000
 MAX_URL_BYTES = 8 * 1024
 MAX_HEADER_BYTES = 16 * 1024
 MAX_URL_FIELDS = 32
@@ -162,7 +168,7 @@ SENSITIVE_RESPONSE_HEADERS = {
     "www-authenticate",
 }
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -770,10 +776,15 @@ def run_html(
     return 0
 
 
-def run_json(path, json_path, depth):
+def run_json(path, json_path, depth, max_items=None):
     """Inspect one local JSON document without entering a network workflow."""
     try:
-        overview = json_report(load_json(path), json_path, depth)
+        overview = json_report(
+            load_json(path),
+            json_path,
+            depth,
+            DEFAULT_MAX_ITEMS if max_items is None else max_items,
+        )
     except SnapshotError as error:
         report("[ERROR]", f"FILE: {error}", RED)
         return 1
@@ -781,8 +792,8 @@ def run_json(path, json_path, depth):
     return 0
 
 
-def run_snapshot_analysis(paths, *, json_path=None, depth=None):
-    """Keep legacy reports unless navigation or display depth was requested."""
+def run_snapshot_analysis(paths, *, json_path=None, depth=None, max_items=None):
+    """Keep legacy reports unless navigation or display limits were requested."""
     snapshots = []
     labels = ("BEFORE", "AFTER") if len(paths) == 2 else ("FILE",)
     for label, path in zip(labels, paths):
@@ -792,7 +803,9 @@ def run_snapshot_analysis(paths, *, json_path=None, depth=None):
             report("[ERROR]", f"{label}: {error}", RED)
             return 1
     try:
-        overview = snapshot_report(*snapshots, path=json_path, depth=depth)
+        overview = snapshot_report(
+            *snapshots, path=json_path, depth=depth, max_items=max_items
+        )
     except SnapshotError as error:
         report("[ERROR]", f"FILE: {error}", RED)
         return 1
@@ -1362,11 +1375,28 @@ def show_url_headers(headers, metadata):
     print("\n".join(lines))
 
 
-def display_url_body(body, media_type, show_body):
+def display_url_body(
+    body,
+    media_type,
+    show_body,
+    json_path=None,
+    depth=None,
+    max_items=None,
+    headers_only=False,
+):
+    """Render the ingested body, optionally a selected JSON subtree.
+
+    Selection happens only after the body passed ingestion and the existing
+    parsing safeguards, and never changes how the body was read. With
+    headers_only, JSON media types are still validated but nothing renders.
+    """
+    media_type = media_type or ""
+    json_document = media_type == "application/json" or media_type.endswith("+json")
+    if json_path is not None and (not body or not json_document):
+        raise ResponseError("JSON navigation requires a JSON response.")
     if not body:
         return
-    media_type = media_type or ""
-    if media_type == "application/json" or media_type.endswith("+json"):
+    if json_document:
         try:
             data = decode_json(body)
             check_depth(data)
@@ -1375,7 +1405,12 @@ def display_url_body(body, media_type, show_body):
                 "Response JSON exceeds the structural complexity budget."
             ) from None
         except (ValueError, RecursionError):
-            if show_body and len(body) <= URL_MAX_RAW_DISPLAY_BYTES:
+            # A selected pointer must never widen into the whole raw body.
+            if (
+                json_path is None
+                and show_body
+                and len(body) <= URL_MAX_RAW_DISPLAY_BYTES
+            ):
                 print(
                     json.dumps(
                         body.decode("utf-8", errors="replace"), ensure_ascii=True
@@ -1384,6 +1419,15 @@ def display_url_body(body, media_type, show_body):
             raise ResponseError(
                 "Response contained invalid or unsupported JSON."
             ) from None
+        if headers_only:
+            return
+        if json_path is not None:
+            try:
+                data = resolve_pointer(data, json_path)
+            except SnapshotError:
+                raise ResponseError(
+                    "JSON Pointer does not resolve in this document."
+                ) from None
         if show_body:
             try:
                 output = format_bounded_json(data)
@@ -1395,7 +1439,12 @@ def display_url_body(body, media_type, show_body):
                 raise ResponseError("Formatted JSON exceeds the 512 KiB limit.")
         else:
             output = bounded_join(
-                describe_structure(data),
+                describe_structure(
+                    data,
+                    () if json_path is None else json_path,
+                    2 if depth is None else depth,
+                    max_items=DEFAULT_MAX_ITEMS if max_items is None else max_items,
+                ),
                 "\n",
                 limit=MAX_REPORT_BYTES - 1,
                 notice=TRUNCATION_NOTICE,
@@ -1422,6 +1471,10 @@ def run_url_request(
     show_body,
     show_headers,
     max_response_bytes,
+    json_path=None,
+    depth=None,
+    max_items=None,
+    headers_only=False,
 ):
     if target.scheme == "https":
         try:
@@ -1451,8 +1504,11 @@ def run_url_request(
                 status = response.status
                 successful = 200 <= status < 300
                 # getheaders() returns (name, value) pairs with repeats kept,
-                # unlike a plain dict collapse.
-                final_headers = response.getheaders() if show_headers else None
+                # unlike a plain dict collapse. --headers-only only changes
+                # presentation: the body is still read and validated in full.
+                final_headers = (
+                    response.getheaders() if (show_headers or headers_only) else None
+                )
                 response_body = None
                 try:
                     if method == "HEAD" or status in (204, 205, 304):
@@ -1477,9 +1533,19 @@ def run_url_request(
                             else ""
                         )
                         report("[ERROR]", f"Request returned HTTP {status}.{note}", RED)
-        if show_headers:
+        if show_headers or headers_only:
             show_url_headers(final_headers, metadata)
-        display_url_body(response_body, metadata.media_type, show_body)
+        # display_url_body keeps validating JSON media types even when
+        # headers_only suppresses every form of body output.
+        display_url_body(
+            response_body,
+            metadata.media_type,
+            show_body,
+            json_path=json_path,
+            depth=depth,
+            max_items=max_items,
+            headers_only=headers_only,
+        )
     except ResponseError as error:
         message = str(error)
     except TimeoutError:
@@ -1498,12 +1564,13 @@ def run_url_request(
 
 
 def run_url_mode(parser, args):
-    if args.keys() - URL_ONLY_OPTIONS - {"url", "param", "json"}:
+    if args.keys() - URL_ONLY_OPTIONS - URL_DISPLAY_OPTIONS - {"url", "param", "json"}:
         parser.usage_error("--url accepts only general-purpose request options")
     if (
         len(args["url"]) != 1
         or args.get("show_body", 0) > 1
         or args.get("show_headers", 0) > 1
+        or args.get("headers_only", 0) > 1
         or any(
             len(args.get(name, ())) > 1
             for name in (
@@ -1513,12 +1580,29 @@ def run_url_mode(parser, args):
                 "timeout",
                 "max_response_size",
                 "ca_bundle",
+                "json_path",
+                "depth",
+                "max_items",
             )
         )
     ):
         parser.usage_error(
             "Specify --url and each single-value request option only once"
         )
+    headers_only = bool(args.get("headers_only"))
+    if headers_only:
+        for name in URL_DISPLAY_OPTIONS | {"show_body", "show_headers"}:
+            if name in args:
+                parser.usage_error(
+                    f"--headers-only cannot be combined with --{name.replace('_', '-')}"
+                )
+    if args.get("show_body"):
+        for name in ("depth", "max_items"):
+            if name in args:
+                parser.usage_error(
+                    f"--{name.replace('_', '-')} affects structural rendering only "
+                    "and cannot be combined with --show-body"
+                )
     method = args.get("method", ("GET",))[0]
     timeout = args.get("timeout", (REQUEST_TIMEOUT,))[0]
     if not 0.1 <= timeout <= 60:
@@ -1528,6 +1612,20 @@ def run_url_mode(parser, args):
         parser.usage_error(
             f"--max-response-size must be between 1 and {MAX_RESPONSE_MIB} MiB"
         )
+    json_path, depth, max_items = None, None, None
+    if args.get("json_path"):
+        try:
+            json_path = parse_pointer(args["json_path"][0])
+        except SnapshotError as error:
+            parser.usage_error(str(error))
+    if args.get("depth"):
+        depth = args["depth"][0]
+        if not 0 <= depth <= 10:
+            parser.usage_error("--depth must be between 0 and 10")
+    if args.get("max_items"):
+        max_items = args["max_items"][0]
+        if not 1 <= max_items <= MAX_DISPLAY_ITEMS:
+            parser.usage_error(f"--max-items must be between 1 and {MAX_DISPLAY_ITEMS}")
     inline = args.get("json", (None,))[0]
     filename = args.get("json_file", (None,))[0]
     if inline is not None and filename is not None:
@@ -1562,6 +1660,10 @@ def run_url_mode(parser, args):
         show_body=bool(args.get("show_body")),
         show_headers=bool(args.get("show_headers")),
         max_response_bytes=max_response_mib * MIB,
+        json_path=json_path,
+        depth=depth,
+        max_items=max_items,
+        headers_only=headers_only,
     )
 
 
@@ -1708,13 +1810,14 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Compare two local JSON documents without network access",
     )
-    json_group = parser.add_argument_group("Offline JSON navigation")
+    json_group = parser.add_argument_group("JSON navigation and display")
     json_group.add_argument(
         "--json-path",
         action="append",
         metavar="POINTER",
         default=argparse.SUPPRESS,
-        help="Select a JSON Pointer, including '' for root (requires --read-json, --read-response, or --compare-json)",
+        help="Select a JSON Pointer, including '' for root (requires --read-json, "
+        "--read-response, --compare-json, or --url)",
     )
     json_group.add_argument(
         "--json-",
@@ -1729,7 +1832,18 @@ def main(argv=None):
         action="append",
         metavar="N",
         default=argparse.SUPPRESS,
-        help="Structural display depth, 0-10; selected root is 0 (default: 2; requires --read-json or --read-response)",
+        help="Structural display depth, 0-10; selected root is 0 (default: 2; "
+        "requires --read-json, --read-response, or --url)",
+    )
+    json_group.add_argument(
+        "--max-items",
+        type=int,
+        action="append",
+        metavar="N",
+        default=argparse.SUPPRESS,
+        help=f"Array entries shown per array, 1-{MAX_DISPLAY_ITEMS} "
+        f"(default: {DEFAULT_MAX_ITEMS}; requires --url, --read-json, "
+        "or --read-response)",
     )
     html_group = parser.add_argument_group("HTML extraction and export")
     html_group.add_argument(
@@ -1886,6 +2000,18 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help=f"Response body limit in MiB, 1-{MAX_RESPONSE_MIB} (default: {DEFAULT_MAX_RESPONSE_MIB}; once, with --url only)",
     )
+    # Keep the established --max-response-size prefixes that --max-items
+    # would otherwise make ambiguous.
+    url_group.add_argument(
+        "--ma",
+        "--max",
+        "--max-",
+        dest="max_response_size",
+        action="append",
+        type=int,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
     url_group.add_argument(
         "--show-body",
         action="count",
@@ -1910,6 +2036,14 @@ def main(argv=None):
         action="count",
         default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
+    )
+    url_group.add_argument(
+        "--headers-only",
+        action="count",
+        default=argparse.SUPPRESS,
+        help="Display only response metadata and final-response headers, "
+        "suppressing body and JSON display (cannot be combined with "
+        "--show-body, --show-headers, --json-path, --depth, or --max-items)",
     )
     pokeapi_group = parser.add_argument_group("PokéAPI options")
     pokeapi_group.add_argument(
@@ -2041,21 +2175,28 @@ def main(argv=None):
     if read_json:
         if len(read_json) != 1:
             parser.usage_error("--read-json may be specified only once")
-        if args.keys() - {"read_json", "json_path", "depth"}:
-            parser.usage_error("--read-json accepts only --json-path and --depth")
+        if args.keys() - {"read_json", "json_path", "depth", "max_items"}:
+            parser.usage_error(
+                "--read-json accepts only --json-path, --depth, and --max-items"
+            )
         if "\0" in str(read_json[0]):
             parser.usage_error("expected a file path without NUL")
     json_paths, depths = args.get("json_path", ()), args.get("depth", ())
-    # Pointer selection and display depth have different eligibility contracts.
+    max_items_values = args.get("max_items", ())
+    # Pointer selection and display limits have different eligibility contracts.
     if depths and not (read_json or read_response):
-        parser.usage_error("--depth requires --read-json or --read-response")
+        parser.usage_error("--depth requires --read-json, --read-response, or --url")
     if json_paths and not (read_json or read_response or compare_json):
         parser.usage_error(
-            "--json-path requires --read-json, --read-response, or --compare-json"
+            "--json-path requires --read-json, --read-response, --compare-json, or --url"
         )
-    if len(json_paths) > 1 or len(depths) > 1:
+    if max_items_values and not (read_json or read_response):
+        parser.usage_error(
+            "--max-items requires --url, --read-json, or --read-response"
+        )
+    if len(json_paths) > 1 or len(depths) > 1 or len(max_items_values) > 1:
         parser.usage_error("Specify each JSON navigation option only once")
-    json_path, depth = None, None
+    json_path, depth, max_items = None, None, None
     if json_paths:
         try:
             json_path = parse_pointer(json_paths[0])
@@ -2065,6 +2206,10 @@ def main(argv=None):
         depth = depths[0]
         if not 0 <= depth <= 10:
             parser.usage_error("--depth must be between 0 and 10")
+    if max_items_values:
+        max_items = max_items_values[0]
+        if not 1 <= max_items <= MAX_DISPLAY_ITEMS:
+            parser.usage_error(f"--max-items must be between 1 and {MAX_DISPLAY_ITEMS}")
     if len(read_response) > 1 or len(compare_responses) > 1:
         parser.usage_error("Specify the snapshot analysis option only once")
     if compare_json:
@@ -2148,12 +2293,15 @@ def main(argv=None):
             read_json[0],
             () if json_path is None else json_path,
             2 if depth is None else depth,
+            max_items,
         )
     if compare_json:
         return run_json_comparison(compare_json[0], json_path=json_path)
     if read_response or compare_responses:
         paths = read_response or compare_responses[0]
-        return run_snapshot_analysis(paths, json_path=json_path, depth=depth)
+        return run_snapshot_analysis(
+            paths, json_path=json_path, depth=depth, max_items=max_items
+        )
     if operation is not None:
         return run_request(
             operation,

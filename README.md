@@ -1,4 +1,4 @@
-# APIWeave v1.10.0
+# APIWeave v1.11.0
 
 **API & Web Data Inspection Toolkit**
 
@@ -7,10 +7,11 @@ authorized HTTP and HTTPS endpoints with `--url`. It also inspects local API
 documentation, JSON, HTML, and website metadata, and demonstrates a live API
 request chain with PokéAPI.
 
-The latest published release is [v1.10.0](https://github.com/Jontilicious/apiweave/releases/tag/v1.10.0).
-This checkout matches the published v1.10.0 release, which adds the opt-in
-`--show-headers` response-header inspection on top of the v1.9.1 configurable
-response limits. Permanent Fedora installation is pending.
+The latest published release is [v1.11.0](https://github.com/Jontelicious/apiweave/releases/tag/v1.11.0).
+This checkout matches the published v1.11.0 release, which adds response
+output controls on top of the v1.10.0 release: `--headers-only`,
+`--json-path` and `--depth` for live `--url` responses, and compact array
+rendering with `--max-items`. Permanent Fedora installation is pending.
 
 ![APIWeave v1.8.1 terminal banner](docs/banner.png)
 
@@ -19,6 +20,9 @@ response limits. Permanent Fedora installation is pending.
 - General-purpose HTTP and HTTPS requests with `--url`: custom headers,
   environment-sourced credentials over HTTPS, JSON bodies, and bounded response
   inspection.
+- Response output control with `--url`: `--headers-only` for header-only
+  display, and `--json-path`, `--depth` and `--max-items` for JSON display
+  control, shared with offline JSON inspection.
 - PokéAPI evolution-chain workflow with response caching, metadata inspection,
   and optional JSON export.
 - Fixed public demo requests (JSONPlaceholder, Postman Echo) with automatic
@@ -28,8 +32,9 @@ response limits. Permanent Fedora installation is pending.
 - Offline inspection and comparison of `apiweave-response-v1` response
   snapshots, including snapshots from earlier APIWeave versions.
 - Offline JSON structure inspection with JSON Pointer navigation and bounded
-  display depth, also available for saved responses, plus offline comparison
-  of two local JSON documents with optional subtree selection.
+  display depth, also available for saved responses and live `--url` JSON
+  responses, plus offline comparison of two local JSON documents with optional
+  subtree selection.
 - Offline HTML inspection and structured extraction with JSON and CSV export.
 - Offline website metadata inspection for `robots.txt`, `security.txt`,
   `llms.txt`, XML sitemaps and sitemap indexes, and HTTP response header captures.
@@ -90,12 +95,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.10.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.11.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.10.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.11.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -135,6 +140,8 @@ example port, or substitute an endpoint you are authorized to contact:
 python apiweave.py --url 'http://127.0.0.1:8080/items' --param page=1
 python apiweave.py --url 'http://127.0.0.1:8080/items' --show-body
 python apiweave.py --url 'http://127.0.0.1:8080/items' --show-headers
+python apiweave.py --url 'http://127.0.0.1:8080/items' --headers-only
+python apiweave.py --url 'http://127.0.0.1:8080/items' --json-path /data/0 --depth 1
 ```
 
 By default, the client sends a GET and shows response metadata. For JSON
@@ -188,10 +195,21 @@ python apiweave.py --help
   whole document.
 - `--read-json FILE`: inspect one local JSON object, array or scalar offline.
 - `--json-path POINTER`: select a value with `--read-json`, `--read-response`,
-  or `--compare-json`.
+  `--compare-json`, or `--url`.
   An explicitly supplied empty pointer (`--json-path ''`) selects the root.
 - `--depth N`: limit structural display nesting to `0–10`, default `2`.
-  Requires `--read-json` or `--read-response`. The selected root is depth `0`.
+  Requires `--read-json`, `--read-response`, or `--url`. The selected root is
+  depth `0`. Affects structural rendering only; cannot be combined with
+  `--show-body`.
+- `--max-items N`: limit array entries shown per array, `1–1000`, default `10`.
+  Requires `--url`, `--read-json`, or `--read-response`. Affects structural
+  rendering only; cannot be combined with `--show-body`. Neither `--depth`
+  nor `--max-items` rejects non-JSON responses; only JSON Pointer navigation
+  requires a JSON response.
+- `--headers-only`: with `--url`, display only response metadata and
+  final-response headers. Suppresses body and JSON display; cannot be combined
+  with `--show-body`, `--show-headers`, `--json-path`, `--depth`, or
+  `--max-items`.
 - `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network
   access. May be specified only once per invocation.
 - `--openapi-method METHOD`: with `--openapi`, show only operations with this
@@ -210,7 +228,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.10.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.11.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -313,7 +331,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.10.0                                   | o
+  o | APIWeave v1.11.0                                   | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -398,6 +416,38 @@ apiweave --url 'https://pokeapi.co/api/v2/pokemon/bulbasaur'
 apiweave --url 'https://pokeapi.co/api/v2/pokemon/bulbasaur' --max-response-size 4
 ```
 
+Response output controls in live HTTP usage. `--headers-only` applies to
+`--url` only; `--json-path`, `--depth` and `--max-items` are the shared JSON
+controls, also available for offline JSON inspection (`--read-json`) and saved
+responses (`--read-response`):
+
+```bash
+apiweave --url https://pokeapi.co/api/v2/pokemon/pikachu --headers-only
+apiweave --url https://pokeapi.co/api/v2/pokemon/pikachu --json-path /moves --depth 1
+apiweave --url https://pokeapi.co/api/v2/pokemon/pikachu --json-path /moves --max-items 5
+```
+
+- `--headers-only` prints the response metadata line and the final-response
+  header block, and suppresses body and JSON display. It does not require
+  `--show-headers`, and it cannot be combined with `--show-body`,
+  `--show-headers`, `--json-path`, `--depth`, or `--max-items`; invalid
+  combinations exit `2` before any network activity. JSON responses still
+  pass the established ingestion and JSON validation, so malformed or
+  over-deep JSON fails with the ordinary diagnostics and exit status while
+  body output stays suppressed.
+- `--json-path POINTER` applies the same RFC 6901 selection as offline JSON
+  inspection to a live JSON response, after the response passed ingestion and
+  parsing safeguards. The selected subtree renders through the shared
+  structural renderer, including its `Selected path:` line. Navigating a
+  non-JSON or empty response, or a pointer that does not resolve, exits `1`
+  with a clear diagnostic. With `--show-body`, the selected value itself is
+  printed as escaped JSON; if JSON validation fails, no raw body is printed,
+  so unselected response content stays hidden.
+- `--depth N` and `--max-items N` keep their offline meanings for live JSON
+  responses; both affect presentation only. Neither rejects a non-JSON
+  response, and neither can be combined with `--show-body`, which renders
+  the body without structural limits.
+
 - Omit `--method` for `GET`. Other methods: `HEAD`, `OPTIONS`, `POST`, `PUT`,
   `PATCH`, and `DELETE`. Only `POST`, `PUT`, and `PATCH` accept a body.
 - Use an explicit `http://` or `https://` URL. Localhost, private addresses,
@@ -462,21 +512,40 @@ escaped size before rendering. Field paths check both JSON Pointer and JSON
 string escaping before expanding each segment.
 
 Stdout shows a bounded structure report for JSON media types. It includes field
-names and types, but no scalar values. `--show-body` explicitly displays escaped
-JSON, UTF-8 text, or a byte representation. This output can expose sensitive
-response data. The JSON validation depth limit (512 levels), structural
-report limit (256 KiB), formatted JSON limit (512 KiB), and 64 KiB raw
-display limit are enforced independently of `--max-response-size`.
-`--show-body` exits `1` if formatted JSON exceeds its limit or if a text or
-binary body exceeds the 64 KiB raw display limit. The escaped
-preview of invalid JSON is also limited to bodies of at most 64 KiB.
+names and types, but no scalar values. Arrays render compactly: when rendering
+reaches an array, at most 10 of its entries are shown by default, followed by a
+line such as `... (item limit; 15 items not shown)` that counts exactly how
+many entries were omitted from display, provided the remaining report budget
+still fits that line; otherwise the report's own truncation notice applies.
+The array's own line still reports its full length, so display truncation is
+distinguishable from the actual response data. Object keys are not capped by
+the item limit, though the depth limit and the report budget can still leave
+individual keys or entries unshown. Use `--max-items N` to change the
+per-array limit; the default is 10 and the maximum is 1000. JSON Pointer
+navigation resolves against the complete parsed response and is independent
+of structural display truncation. These display limits are presentation only:
+they never change response ingestion, the `--max-response-size` limit, or
+JSON parsing budgets.
+`--show-body` explicitly displays escaped JSON, UTF-8 text, or a byte
+representation. This output can expose sensitive response data. The JSON
+validation depth limit (512 levels), structural report limit (256 KiB),
+formatted JSON limit (512 KiB), and 64 KiB raw display limit are enforced
+independently of `--max-response-size`. `--show-body` exits `1` if formatted
+JSON exceeds its limit or if a text or binary body exceeds the 64 KiB raw
+display limit. The escaped preview of invalid JSON is also limited to bodies
+of at most 64 KiB.
 
 Add `--show-headers` (once, with `--url` only) to display the headers of the
 final response before any body output. Because redirects are not followed, the
 displayed headers are always the final response received; informational 1xx
 header sections are never shown. Repeated header fields appear as separate
 lines, and fields print in sorted name order for readability. Header order
-carries no security meaning.
+carries no security meaning. `--headers-only` prints the same header block
+through the same formatting and redaction path, and additionally suppresses
+body and JSON display. It is a presentation option only: the request keeps
+its method, framing, TLS, redirect, credential and timeout protections, the
+response body is still read within the established size limits, and JSON
+responses still pass the established JSON validation.
 
 Every header name and value is treated as untrusted server input. Control
 characters, ANSI escape sequences, and line breaks render as visible escapes,
@@ -512,7 +581,8 @@ response.
 General-purpose responses are never cached or saved as snapshots. The 512 KiB
 snapshot cap still applies to `--save-response`, which is available only with
 fixed demo requests. Redirects are reported without following them, and their
-`Location` headers are never displayed, including under `--show-headers`.
+`Location` header values are always redacted, including under `--show-headers`
+and `--headers-only`; the field name may still appear in the header block.
 The client sends no retries and never follows links
 from response bodies.
 
@@ -666,10 +736,10 @@ report limit is reached. A completed command exits `0`, even when differences
 exist or the report is truncated. Input errors exit `1`; invalid option
 combinations exit `2`.
 
-`--read-response` retains that summary when neither `--json-path` nor `--depth`
-is supplied. Either option requests the structural tree described below,
-while keeping the snapshot metadata. Pointers start at the stored `response`,
-not the snapshot envelope:
+`--read-response` retains that summary when none of `--json-path`, `--depth`,
+or `--max-items` is supplied. Any of these options requests the structural
+tree described below, while keeping the snapshot metadata. Pointers start at
+the stored `response`, not the snapshot envelope:
 
 ```bash
 python apiweave.py --read-response examples/response-before.json --json-path /items/0
@@ -764,7 +834,8 @@ python apiweave.py --read-json examples/document.json --json-path /meta/source~1
 
 Any JSON root type is supported. Reports show the selected path, types and
 container sizes, not scalar contents. Object keys are sorted; array entries
-keep their index order. Paths remain relative to the original document root
+keep their index order. Large arrays render compactly with the omission marker
+described below. Paths remain relative to the original document root
 (or stored response), even when display depth starts at a selected subtree.
 For `/data/0 --depth 1`, the example report is:
 
@@ -800,14 +871,22 @@ Root: object (5 fields)
 Quote pointers containing shell-special characters. Pointers and filenames can
 also use `--json-path=VALUE` and `--read-json=FILE` when needed.
 
-### Depth, limits and safety
+### Depth, item limits and safety
 
 Display depth defaults to `2`, with a maximum of `10`; `0` shows only the
 selected root type and size. Nonempty containers at the boundary explicitly
 state how many immediate children are not shown. Empty containers need no marker.
-This is independent of validation: the entire input must pass strict JSON
-validation and the **512-level nesting limit**, even for a shallow display or
-a selected subtree.
+When rendering reaches an array, at most `--max-items` entries (default `10`,
+maximum `1000`) are shown, followed by a line stating exactly how many items
+were not shown, provided the remaining report budget fits that line. Object
+keys are not capped by the item limit, though the depth limit and report
+budget can still leave individual keys or entries unshown. Depth omission,
+item omission and byte-limit truncation have different markers, so display
+truncation is distinguishable from missing data. JSON Pointer navigation
+resolves against the complete parsed document and is independent of display
+truncation. This is independent of validation: the entire input must pass
+strict JSON validation and the **512-level nesting limit**, even for a shallow
+display or a selected subtree.
 
 Inputs must be regular local **UTF-8** files no larger than **512 KiB**.
 Duplicate object keys, non-finite numbers (including overflowing floats),
@@ -825,12 +904,14 @@ have different markers. No input is changed; no cache, export or network
 request is made. These bounds are not comprehensive CPU or memory guarantees.
 
 Each option may appear once. `--json-path` requires `--read-json`,
-`--read-response`, or `--compare-json`; `--depth` requires `--read-json` or
-`--read-response`; other modes and request, PokéAPI or export options cannot
-be combined with them. Invalid combinations, malformed pointer syntax and
-invalid depth exit `2` before input is read. Invalid documents or unresolved
-pointers exit `1` without partial stdout. Successful inspections, including
-depth-limited or byte-truncated reports, exit `0`.
+`--read-response`, `--compare-json`, or `--url`; `--depth` requires
+`--read-json`, `--read-response`, or `--url`; `--max-items` requires `--url`,
+`--read-json`, or `--read-response`; other modes and request, PokéAPI or
+export options cannot be combined with them. Invalid combinations, malformed
+pointer syntax, invalid depth and invalid item counts exit `2` before input
+is read. Invalid documents or unresolved pointers exit `1` without partial
+stdout. Successful inspections, including depth-limited, item-limited or
+byte-truncated reports, exit `0`.
 
 The POST option `--json` is unchanged. Its existing `--j`, `--js` and `--jso`
 abbreviations remain POST options. Existing `--rea`, `--read` and `--read-`
@@ -1211,6 +1292,41 @@ at runtime. Use an isolated environment for installation.
 
 ## Changelog
 
+### v1.11.0
+
+- AW1110: add response output controls for `--url`. `--headers-only` prints
+  response metadata and the final-response header block with the established
+  redaction, and suppresses body and JSON display. It stays a presentation
+  option: the request method, framing, TLS, redirect and size protections are
+  unchanged, JSON responses still pass the established JSON validation, and
+  invalid combinations exit `2` before any network activity.
+- `--json-path`, `--depth` and `--max-items` now also work on live `--url`
+  JSON responses, after ingestion and parsing safeguards pass, reusing the
+  offline JSON Pointer and structural renderer. `--depth` and `--max-items`
+  affect structural JSON rendering only; they do not reject non-JSON HTTP
+  responses. `--json-path` requires a JSON response: navigating a non-JSON or
+  empty response, or a pointer that does not resolve, fails with a clear
+  diagnostic instead of a misleading success. When a pointer is supplied,
+  failed JSON validation never falls back to printing the raw body, so
+  unselected response content stays hidden.
+- Arrays render compactly in the shared structural renderer: at most 10
+  entries per array by default, with an exact omission count. Object keys are
+  not capped by the item limit. `--max-items N` (1–1000) adjusts the limit
+  for live and offline inspection. `--summary` was deliberately omitted:
+  `--headers-only`, `--json-path`, `--depth` and compact arrays already solve
+  the demonstrated verbosity problem.
+- `--depth` and `--max-items` affect structural rendering only and cannot be
+  combined with `--show-body`; that combination exits `2` before networking.
+- The previously accepted prefixes `--ma`, `--max` and `--max-` keep their
+  `--max-response-size` meaning through hidden aliases.
+- Structural reports change for live and offline JSON alike: wide arrays no
+  longer fill the 256 KiB report with one line per entry. Byte-limit
+  truncation still applies to wide objects and long paths.
+- `--headers-only` does not reduce the downloaded response-body size and does
+  not change the request method.
+- Verified with 201 passing regression tests on CPython 3.14.11
+  and 201 on CPython 3.12.15.
+
 ### v1.10.0
 
 - AW200: add opt-in `--show-headers` for general-purpose `--url` requests. The
@@ -1252,6 +1368,15 @@ at runtime. Use an isolated environment for installation.
 
 ## Python compatibility
 
+- AgentVM: v1.11.0 release-candidate verification on CPython 3.14.11 and
+  CPython 3.12.15: 201 passing regression tests on each interpreter; Ruff
+  lint, Ruff formatting, and `git diff --check` passed; the offline wheel
+  build, temporary isolated installation, installed version and help, offline
+  JSON inspection with `--json-path`, `--depth` and `--max-items`, `pip check`
+  and checksum verification passed. CPython 3.12.15 used the existing project
+  dependency directory through `PYTHONPATH`; it was not a separately
+  provisioned Python 3.12 environment. The release was subsequently
+  published on GitHub. Permanent Fedora installation remains pending.
 - AgentVM: v1.10.0 release-candidate verification on CPython 3.14.11 and
   CPython 3.12.15: 192 passing regression tests on each interpreter; Ruff
   lint, Ruff formatting, and `git diff --check` passed; the offline wheel
