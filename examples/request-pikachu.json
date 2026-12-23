@@ -1,0 +1,9 @@
+{
+  "schema": "apiweave-request-v1",
+  "request": {
+    "method": "GET",
+    "url": "https://pokeapi.co/api/v2/pokemon/pikachu",
+    "params": [],
+    "headers": {}
+  }
+}

@@ -18,6 +18,7 @@ py-modules = [
     "html_reader",
     "metadata_reader",
     "openapi_reader",
+    "request_profiles",
     "response_snapshot",
 ]
 

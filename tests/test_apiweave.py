@@ -973,10 +973,10 @@ class BannerPresentationTests(unittest.TestCase):
         with patch.object(apiweave, "VERSION", "9.9.9"):
             rebuilt = "".join(text for text, _colour in apiweave._banner_segments())
         self.assertIn("APIWeave v9.9.9", rebuilt)
-        self.assertEqual(apiweave.VERSION, "1.12.0")
-        self.assertIn("APIWeave v1.12.0", apiweave.BANNER)
+        self.assertEqual(apiweave.VERSION, "1.13.0")
+        self.assertIn("APIWeave v1.13.0", apiweave.BANNER)
         self.assertNotIn("1.8.1", apiweave.BANNER)
-        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.12.0\n", ""))
+        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.13.0\n", ""))
 
     def test_readme_banner_example_matches_banner(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
@@ -1691,7 +1691,7 @@ class JsonInspectionTests(unittest.TestCase):
             XDG_CACHE_HOME=str(self.directory / "cache"),
         )
         for args, expected, message in (
-            (("--version",), 0, "APIWeave 1.12.0"),
+            (("--version",), 0, "APIWeave 1.13.0"),
             (("--help",), 0, "--read-json FILE"),
             (
                 ("--read-json=./" + self.path.name, "--json-path", "/data/0"),
@@ -2353,8 +2353,8 @@ class JsonComparisonTests(unittest.TestCase):
         self.assertEqual((status, stderr), (0, ""))
         for text in (
             "--compare-json BEFORE AFTER",
-            "requires --read-json, --read-response, --compare-json, or --url",
-            "requires --read-json, --read-response, or --url",
+            "requires --read-json, --read-response, --compare-json, --url, or --profile",
+            "requires --read-json, --read-response, --url, or --profile",
             "--max-items N",
         ):
             # Help wrapping can split a phrase across lines; compare on one line.

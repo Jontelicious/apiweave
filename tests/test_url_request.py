@@ -17,6 +17,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 
 import apiweave
+import request_profiles
 import response_snapshot
 
 
@@ -1882,6 +1883,756 @@ class URLRequestTests(unittest.TestCase):
                 )
                 self.assertEqual(proxy.requests, [])
                 self.assertNotIn("fixture-auth", stdout + stderr)
+
+
+class ProfileRequestTests(unittest.TestCase):
+    """Focused tests for --profile request profiles (apiweave-request-v1)."""
+
+    def write_profile(self, directory, payload, name="profile.json"):
+        path = Path(directory) / name
+        if isinstance(payload, bytes):
+            path.write_bytes(payload)
+        elif isinstance(payload, str):
+            path.write_text(payload, encoding="utf-8")
+        else:
+            path.write_text(json.dumps(payload), encoding="utf-8")
+        return str(path)
+
+    def profile(self, url, **request):
+        request.setdefault("url", url)
+        return {"schema": request_profiles.PROFILE_SCHEMA, "request": request}
+
+    def test_profile_executes_exactly_one_get_request(self):
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
+        ):
+            profile = self.write_profile(directory, self.profile(url))
+            code, stdout, stderr = run_cli("--profile", profile)
+            self.assertEqual(code, 0, stderr)
+            # Default reporting stays structural: values stay off stdout.
+            self.assertIn("Root: object (1 field)", stdout)
+            self.assertIn('"/value": string', stdout)
+            self.assertNotIn("fixture-body-value", stdout)
+            self.assertEqual(len(server.requests), 1)
+            command, target, headers, body = server.requests[0]
+            self.assertEqual((command, target.path, body), ("GET", "/", b""))
+            self.assertEqual(headers.get("User-Agent"), f"APIWeave/{apiweave.VERSION}")
+            self.assertEqual(headers.get("Accept-Encoding"), "identity")
+
+    def test_profile_methods_params_headers_and_json_bodies(self):
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
+        ):
+            # Repeated parameter names keep their order through the shared
+            # request-target path.
+            profile = self.write_profile(
+                directory,
+                self.profile(
+                    url,
+                    params=[["tag", "a"], ["tag", "b"], ["query", "x y"]],
+                ),
+            )
+            code, _stdout, stderr = run_cli("--profile", profile)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(
+                parse_qsl(server.requests[0][1].query),
+                [("tag", "a"), ("tag", "b"), ("query", "x y")],
+            )
+
+            server.requests.clear()
+            profile = self.write_profile(
+                directory,
+                self.profile(
+                    url,
+                    method="POST",
+                    headers={"X-Fixture": "fixture-header-value"},
+                    json={"topic": "fixture"},
+                ),
+            )
+            code, _stdout, stderr = run_cli("--profile", profile)
+            self.assertEqual(code, 0, stderr)
+            command, _target, headers, body = server.requests[0]
+            self.assertEqual(command, "POST")
+            self.assertEqual(headers.get("X-Fixture"), "fixture-header-value")
+            self.assertEqual(headers.get("Content-Type"), "application/json")
+            # The json member's source bytes are transmitted, including the
+            # file's spacing around values.
+            self.assertEqual(body, b'{"topic": "fixture"}')
+
+            server.requests.clear()
+            profile = self.write_profile(
+                directory,
+                self.profile(url, method="PUT", json=None),
+            )
+            code, _stdout, stderr = run_cli("--profile", profile)
+            self.assertEqual(code, 0, stderr)
+            # An explicit JSON null is a real body, distinct from no json field.
+            self.assertEqual(server.requests[0][3], b"null")
+
+            server.requests.clear()
+            profile = self.write_profile(
+                directory,
+                self.profile(url, method="PATCH", json=[1, 2]),
+            )
+            self.assertEqual(run_cli("--profile", profile)[0], 0)
+            self.assertEqual(server.requests[0][3], b"[1, 2]")
+            self.assertEqual(server.requests[0][0], "PATCH")
+
+    def test_profile_inspection_and_snapshot_options(self):
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
+        ):
+            profile = self.write_profile(directory, self.profile(url))
+            code, stdout, stderr = run_cli(
+                "--profile", profile, "--show-headers", "--json-path", "/value"
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("RESPONSE HEADERS", stdout)
+            self.assertIn('Selected path: "/value"', stdout)
+            self.assertIn("Root: string", stdout)
+
+            code, stdout, stderr = run_cli("--profile", profile, "--headers-only")
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("RESPONSE HEADERS | 200 OK", stdout)
+            self.assertNotIn("fixture-body-value", stdout)
+
+            profile = self.write_profile(directory, self.profile(url + "/many-items"))
+            code, stdout, stderr = run_cli("--profile", profile, "--max-items", "3")
+            self.assertEqual(code, 0, stderr)
+            self.assertIn('"/moves/2"', stdout)
+            self.assertIn("item limit; 22 items not shown", stdout)
+            self.assertNotIn('"/moves/3"', stdout)
+
+            snapshot = Path(directory) / "snapshot.json"
+            profile = self.write_profile(directory, self.profile(url))
+            code, stdout, stderr = run_cli(
+                "--profile", profile, "--save-response", str(snapshot)
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("Snapshot mode:", stderr)
+            self.assertIn(f"Saved response snapshot to {str(snapshot)!a}", stderr)
+            self.assertEqual(S_IMODE(snapshot.stat().st_mode), 0o600)
+            code, stdout, stderr = run_cli(
+                "--read-response", str(snapshot), "--json-path", "/value"
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("Root: string", stdout)
+            self.assertEqual(len(server.requests), 4)
+
+    def test_profile_json_bodies_reach_the_wire_with_source_numbers(self):
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
+        ):
+            cases = (
+                (
+                    "big-precision",
+                    '{"schema": "apiweave-request-v1", "request": {"url": "'
+                    + url
+                    + '",'
+                    ' "method": "POST", "json": {"n": 9007199254740993.0}}}',
+                    b'{"n": 9007199254740993.0}',
+                ),
+                (
+                    "underflow",
+                    '{"schema": "apiweave-request-v1", "request": {"url": "'
+                    + url
+                    + '",'
+                    ' "method": "POST", "json": 1e-400}}',
+                    b"1e-400",
+                ),
+                (
+                    "nested-and-escaped",
+                    '{"schema": "apiweave-request-v1", "request": {"url": "'
+                    + url
+                    + '",'
+                    ' "method": "POST", "json": {"a\\"{}:": [ 1e-400 ,'
+                    ' {"json": "9007199254740993.0"} ]}}}',
+                    b'{"a\\"{}:": [ 1e-400 , {"json": "9007199254740993.0"} ]}',
+                ),
+                (
+                    "array-root",
+                    '{"schema": "apiweave-request-v1", "request": {"url": "'
+                    + url
+                    + '",'
+                    ' "method": "PATCH", "json": [ 1 , {"n": 9007199254740993.0} ]}}',
+                    b'[ 1 , {"n": 9007199254740993.0} ]',
+                ),
+                (
+                    "explicit-null",
+                    '{"schema": "apiweave-request-v1", "request": {"url": "'
+                    + url
+                    + '",'
+                    ' "method": "PUT", "json":   null  }}',
+                    b"null",
+                ),
+            )
+            for label, text, expected in cases:
+                with self.subTest(label=label):
+                    profile = self.write_profile(directory, text, name=f"{label}.json")
+                    code, _stdout, stderr = run_cli("--profile", profile)
+                    self.assertEqual(code, 0, stderr)
+                    sent = server.requests[-1][3]
+                    # The HTTP server observed the original source bytes, not
+                    # rounded or underflowed reserializations.
+                    self.assertEqual(sent, expected)
+            self.assertEqual(len(server.requests), len(cases))
+
+    def test_profile_json_survives_separator_whitespace(self):
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
+        ):
+            # All four JSON whitespace characters sit on both sides of the
+            # colons and commas at the profile root, inside the request
+            # object, and around the body's own separators. Members are
+            # reordered, and the body keeps the corrected numeric spellings.
+            text = (
+                '{\r\n"request" :\t{\n"url"\t :  "' + url + '" ,\r\n'
+                '"json"\t:\t{"n" : 9007199254740993.0 ,\n"x" : 1e-400} ,\r\n'
+                '"method" : "POST"\t}\n,\n"schema"\t :\t"apiweave-request-v1"\r\n}'
+            )
+            profile = self.write_profile(directory, text, name="whitespace.json")
+            code, _stdout, stderr = run_cli("--profile", profile)
+            self.assertEqual(code, 0, stderr)
+            command, _target, headers, body = server.requests[0]
+            self.assertEqual(command, "POST")
+            self.assertEqual(headers.get("Content-Type"), "application/json")
+            # The transmitted bytes are the json member's original source,
+            # including its internal whitespace and numeric spellings.
+            self.assertEqual(body, b'{"n" : 9007199254740993.0 ,\n"x" : 1e-400}')
+
+    def test_profile_header_accounting_boundary(self):
+        name = "X-Lab"
+        at_limit = "v" * (apiweave.MAX_HEADER_BYTES - 4 - len(name))
+        self.assertEqual(len(name) + len(at_limit) + 4, apiweave.MAX_HEADER_BYTES)
+        over = at_limit + "v"
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
+        ):
+            # Exactly the accepted accounting limit succeeds; the shared
+            # validator no longer charges the profile a phantom space byte.
+            profile = self.write_profile(
+                directory, self.profile(url, headers={name: at_limit})
+            )
+            code, _stdout, stderr = run_cli("--profile", profile)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(server.requests[0][2][name], at_limit)
+            server.requests.clear()
+
+            profile = self.write_profile(
+                directory, self.profile(url, headers={name: over}), name="over.json"
+            )
+            code, stdout, stderr = run_cli("--profile", profile)
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn("Custom headers exceed the 16 KiB limit", stderr)
+
+            # A leading space in the value counts, matching the equivalent
+            # "--header NAME: VALUE" spelling.
+            profile = self.write_profile(
+                directory,
+                self.profile(url, headers={name: " " + at_limit}),
+                name="space.json",
+            )
+            code, stdout, stderr = run_cli("--profile", profile)
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn("Custom headers exceed the 16 KiB limit", stderr)
+            self.assertEqual(server.requests, [])
+
+            # The equivalent --url header hits the same accounting limit.
+            code, _stdout, stderr = run_cli(
+                "--url", url, "--header", f"{name}: {at_limit[:-1]}"
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(server.requests[0][2][name], at_limit[:-1])
+
+    def test_profile_configuration_errors_fail_before_network(self):
+        # Every case is rejected during configuration; the connection-class
+        # patches below prove no connection is attempted for any destination.
+        cases = (
+            ("malformed UTF-8", b'{"schema": "\xff"}', "valid UTF-8 JSON"),
+            ("invalid JSON", b"{", "valid UTF-8 JSON"),
+            (
+                "duplicate JSON key",
+                b'{"schema": "apiweave-request-v1", "schema": "x", "request": {}}',
+                "Profile JSON: Duplicate JSON object key.",
+            ),
+            (
+                "non-finite number",
+                (
+                    b'{"schema": "apiweave-request-v1", "request": '
+                    b'{"url": "http://x/", "method": "POST", "json": NaN}}'
+                ),
+                "Profile JSON: JSON numbers must be finite.",
+            ),
+            ("deep nesting", b"[" * 600 + b"]" * 600, "nested too deeply"),
+            (
+                "oversized profile",
+                b'{"schema": "apiweave-request-v1", "request": {"url": "'
+                + b"a" * (128 * 1024)
+                + b'"}}',
+                "Profile exceeds the 128 KiB size limit",
+            ),
+            (
+                "unknown field",
+                {"request": {"url": "http://x/", "query": []}},
+                "Profile request contains an unknown field",
+            ),
+            (
+                "missing request field",
+                {"schema_only": True},
+                "exactly the fields schema and request",
+            ),
+            (
+                "non-object request",
+                {"request": []},
+                "Profile request must contain a JSON object",
+            ),
+            (
+                "wrong schema",
+                {"schema": "other-v1", "request": {}},
+                "Expected an apiweave-request-v1 profile schema",
+            ),
+            ("missing url", {"request": {}}, "requires a url string"),
+            ("non-string url", {"request": {"url": 5}}, "requires a url string"),
+            (
+                "invalid profile url",
+                {"request": {"url": "ftp://x/"}},
+                "Profile request url requires HTTP or HTTPS",
+            ),
+            (
+                "unsupported method",
+                {"request": {"url": "http://x/", "method": "TRACE"}},
+                "Profile request method must be one of",
+            ),
+            (
+                "json body with GET",
+                {"request": {"url": "http://x/", "json": {}}},
+                "Profile JSON bodies require method POST, PUT, or PATCH",
+            ),
+            (
+                "params not an array",
+                {"request": {"url": "http://x/", "params": {}}},
+                "Profile request params must be a JSON array",
+            ),
+            (
+                "parameter wrong shape",
+                {"request": {"url": "http://x/", "params": [["a"]]}},
+                "Profile parameter #1 must be a pair of strings",
+            ),
+            (
+                "parameter name with equals sign",
+                {"request": {"url": "http://x/", "params": [["a=b", "c"]]}},
+                "Profile parameter #1 name must be nonempty without '='",
+            ),
+            (
+                "empty parameter name",
+                {"request": {"url": "http://x/", "params": [["", "c"]]}},
+                "Profile parameter #1 name must be nonempty without '='",
+            ),
+            (
+                "headers not an object",
+                {"request": {"url": "http://x/", "headers": []}},
+                "Profile request headers must map names to strings",
+            ),
+            (
+                "header value not a string",
+                {"request": {"url": "http://x/", "headers": {"A": 5}}},
+                "Profile request headers must map names to strings",
+            ),
+            (
+                "header name with colon",
+                {"request": {"url": "http://x/", "headers": {"A:B": "c"}}},
+                "Profile header name must not contain ':'",
+            ),
+            (
+                "oversized serialized body",
+                {
+                    "request": {
+                        "url": "http://x/",
+                        "method": "POST",
+                        "json": "x" * 70000,
+                    }
+                },
+                "Profile JSON body exceeds the 64 KiB limit",
+            ),
+        )
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, _url),
+            patch("apiweave.HTTPConnection") as cleartext,
+            patch("apiweave.HTTPSConnection") as tls,
+        ):
+            for index, (label, payload, expected) in enumerate(cases):
+                with self.subTest(case=label):
+                    if isinstance(payload, dict):
+                        payload = {
+                            "schema": request_profiles.PROFILE_SCHEMA,
+                            **payload,
+                        }
+                    profile = self.write_profile(
+                        directory, payload, name=f"bad-{index}.json"
+                    )
+                    code, stdout, stderr = run_cli("--profile", profile)
+                    self.assertEqual((code, stdout), (2, ""), (label, stderr))
+                    self.assertIn(expected, " ".join(stderr.split()))
+            self.assertEqual(server.requests, [])
+            # Rejection happened entirely before connection construction.
+            cleartext.assert_not_called()
+            tls.assert_not_called()
+
+        with TemporaryDirectory() as directory:
+            for label, path, expected in (
+                (
+                    "missing file",
+                    str(Path(directory) / "missing.json"),
+                    "Could not read the profile file.",
+                ),
+                ("directory", directory, "Expected a regular local file."),
+                ("current directory", ".", None),
+                (
+                    "NUL byte in path",
+                    str(Path(directory) / "bad\0path.json"),
+                    "Could not read the profile file.",
+                ),
+            ):
+                with self.subTest(case=label):
+                    code, stdout, stderr = run_cli("--profile", path)
+                    self.assertEqual((code, stdout), (2, ""), stderr)
+                    if expected is not None:
+                        self.assertIn(expected, " ".join(stderr.split()))
+
+    def test_profile_rejects_conflicting_options(self):
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
+        ):
+            profile = self.write_profile(directory, self.profile(url))
+            for conflict, expected in (
+                (("--url", url), "invalid use of --url; see --help"),
+                (("--method", "POST"), "cannot be combined with --method"),
+                (("--param", "key=value"), "cannot be combined with --param"),
+                (("--header", "X-Fixture: value"), "cannot be combined with --header"),
+                (("--json", "{}"), "cannot be combined with --json"),
+                (("--json-file", profile), "cannot be combined with --json-file"),
+                (
+                    ("--limit", "2"),
+                    "--profile accepts only general-purpose request options",
+                ),
+                (
+                    ("--read-json", profile),
+                    "invalid use of --read-json; see --help",
+                ),
+            ):
+                with self.subTest(conflict=conflict[0]):
+                    code, stdout, stderr = run_cli("--profile", profile, *conflict)
+                    self.assertEqual((code, stdout), (2, ""), stderr)
+                    self.assertIn(expected, " ".join(stderr.split()))
+            self.assertEqual(server.requests, [])
+            # The established --p abbreviation still resolves to --param.
+            code, stdout, stderr = run_cli("--profile", profile, "--p", "key=value")
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn("cannot be combined with --param", " ".join(stderr.split()))
+            # Repeated --profile options are rejected.
+            code, stdout, stderr = run_cli("--profile", profile, "--profile", profile)
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn("--profile may be specified only once", stderr)
+            # Single-value request options keep their limits.
+            code, stdout, stderr = run_cli("--profile", profile, "--timeout", "99")
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn("--timeout must be between 0.1 and 60 seconds", stderr)
+
+    def test_profile_protections_cannot_be_bypassed(self):
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
+        ):
+
+            def bad_profile(request, expected, name):
+                profile = self.write_profile(
+                    directory,
+                    {"schema": request_profiles.PROFILE_SCHEMA, "request": request},
+                    name=name,
+                )
+                code, stdout, stderr = run_cli("--profile", profile)
+                self.assertEqual((code, stdout), (2, ""), stderr)
+                self.assertIn(expected, " ".join(stderr.split()))
+
+            bad_profile(
+                {"url": url, "headers": {"Authorization": "Bearer x"}},
+                "Profile header #1 uses a credential-like name",
+                "credential-header.json",
+            )
+            bad_profile(
+                {"url": url, "headers": {"Host": "fixture.invalid"}},
+                "Profile header #1 uses a reserved transport header",
+                "reserved-header.json",
+            )
+            bad_profile(
+                {"url": url, "headers": {"X-One": "a", "x-one": "b"}},
+                "Profile header #2 repeats a header name",
+                "duplicate-header.json",
+            )
+            bad_profile(
+                {"url": url, "headers": {"X-Fixture": "\x1b"}},
+                "Profile header #1 value must contain only printable ASCII",
+                "escape-header.json",
+            )
+            bad_profile(
+                {"url": url, "params": [["k", "\t"]]},
+                "Profile parameter #1 contains a control or invalid character",
+                "control-param.json",
+            )
+            bad_profile(
+                {"url": url + "/" + "x" * 9000},
+                "Profile request url must be an ASCII URL of at most 8 KiB",
+                "long-url.json",
+            )
+            bad_profile(
+                {"url": url, "params": [[f"p{i}", "v"] for i in range(33)]},
+                "Profile parameter exceeds the count or request-target limit",
+                "many-params.json",
+            )
+            bad_profile(
+                {"url": url, "headers": {f"X-H{i:02d}": "v" for i in range(33)}},
+                "Specify at most 32 custom headers",
+                "many-headers.json",
+            )
+            self.assertEqual(server.requests, [])
+
+            profile = self.write_profile(directory, self.profile(url))
+
+            # --header-env keeps its HTTPS-only rule in profile mode.
+            code, stdout, stderr = run_cli(
+                "--profile", profile, "--header-env", "X-Token=FIXTURE_TOKEN"
+            )
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn("--header-env requires HTTPS", " ".join(stderr.split()))
+            # Missing environment variables fail before any network activity.
+            # The check needs an HTTPS target; no connection is attempted.
+            # MISSING_ENV_VAR is scoped out of the process environment, so
+            # the case holds even when the parent environment defines it.
+            env = dict(os.environ)
+            env.pop("MISSING_ENV_VAR", None)
+            missing_env = self.write_profile(
+                directory,
+                self.profile(f"https://127.0.0.1:{urlsplit(url).port}/"),
+                name="https-missing-env.json",
+            )
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch("apiweave.HTTPConnection") as cleartext,
+                patch("apiweave.HTTPSConnection") as tls,
+            ):
+                code, stdout, stderr = run_cli(
+                    "--profile", missing_env, "--header-env", "X-Token=MISSING_ENV_VAR"
+                )
+                self.assertEqual((code, stdout), (2, ""), stderr)
+                self.assertIn(
+                    "environment variable is missing or empty",
+                    " ".join(stderr.split()),
+                )
+                cleartext.assert_not_called()
+                tls.assert_not_called()
+
+            # A headerless GET profile stays snapshot-eligible.
+            snapshot = Path(directory) / "snapshot.json"
+            code, stdout, stderr = run_cli(
+                "--profile", profile, "--save-response", str(snapshot)
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn(f"Saved response snapshot to {str(snapshot)!a}", stderr)
+            # Profile-defined headers restore the custom-header prohibition.
+            with_headers = self.write_profile(
+                directory,
+                self.profile(url, headers={"X-Fixture": "value"}),
+                name="with-headers.json",
+            )
+            code, stdout, stderr = run_cli(
+                "--profile", with_headers, "--save-response", str(snapshot)
+            )
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn(
+                "--save-response cannot be combined with profile headers", stderr
+            )
+            self.assertEqual(len(server.requests), 1)
+
+            # Non-GET profiles cannot save snapshots.
+            post_profile = self.write_profile(
+                directory,
+                self.profile(url, method="POST", json={}),
+                name="post.json",
+            )
+            code, stdout, stderr = run_cli(
+                "--profile", post_profile, "--save-response", str(snapshot)
+            )
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn(
+                "--save-response with --profile requires a GET request", stderr
+            )
+
+            # Redirects are still not followed through profile mode.
+            server.redirect_to = url + "/target"
+            redirect_profile = self.write_profile(
+                directory, self.profile(url + "/redirect"), name="redirect.json"
+            )
+            code, stdout, stderr = run_cli("--profile", redirect_profile)
+            self.assertEqual(code, 1)
+            self.assertIn("Root: object", stdout)
+            self.assertIn("Request returned HTTP 302.", stderr)
+            self.assertIn("Redirects are not followed.", stderr)
+            self.assertNotIn("/target", stdout + stderr)
+            self.assertEqual(len(server.requests), 2)
+
+    def test_profile_rejects_lone_surrogates_without_echoing(self):
+        with (
+            TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
+            patch("apiweave.HTTPConnection") as cleartext,
+            patch("apiweave.HTTPSConnection") as tls,
+        ):
+            header_profile = self.write_profile(
+                directory,
+                self.profile(url, headers={"X-Bad": "ok\ud800after"}),
+                name="surrogate-header.json",
+            )
+            code, stdout, stderr = run_cli("--profile", header_profile)
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn(
+                "Profile header #1 value must contain only printable ASCII",
+                " ".join(stderr.split()),
+            )
+            param_profile = self.write_profile(
+                directory,
+                self.profile(url, params=[["q", "ok\udbffafter"]]),
+                name="surrogate-param.json",
+            )
+            code, stdout, stderr = run_cli("--profile", param_profile)
+            self.assertEqual((code, stdout), (2, ""), stderr)
+            self.assertIn(
+                "Profile parameter #1 contains a control or invalid character",
+                " ".join(stderr.split()),
+            )
+            # The unsanitizable values never reach the diagnostics.
+            for stream in (stdout, stderr):
+                self.assertNotIn("\ud800", stream)
+                self.assertNotIn("\udbff", stream)
+            cleartext.assert_not_called()
+            tls.assert_not_called()
+            self.assertEqual(server.requests, [])
+
+    def test_nul_profile_path_raises_profile_error_in_process(self):
+        with self.assertRaises(request_profiles.ProfileError):
+            request_profiles.parse_request_profile(
+                "bad\0path.json", url_methods=("GET",), json_body_methods={"POST"}
+            )
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CLI is unavailable")
+    def test_profile_https_and_ca_bundle(self):
+        with TemporaryDirectory() as directory:
+            cert_dir = Path(directory)
+            (cert_dir / "extensions").write_text(
+                "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+                encoding="ascii",
+            )
+            for command in (
+                (
+                    "req",
+                    "-new",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=APIWeave Test CA",
+                    "-keyout",
+                    "ca.key",
+                    "-out",
+                    "ca.pem",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign,cRLSign",
+                ),
+                (
+                    "req",
+                    "-new",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-subj",
+                    "/CN=loopback",
+                    "-keyout",
+                    "server.key",
+                    "-out",
+                    "server.csr",
+                ),
+                (
+                    "x509",
+                    "-req",
+                    "-in",
+                    "server.csr",
+                    "-CA",
+                    "ca.pem",
+                    "-CAkey",
+                    "ca.key",
+                    "-set_serial",
+                    "1",
+                    "-days",
+                    "1",
+                    "-extfile",
+                    "extensions",
+                    "-out",
+                    "server.pem",
+                ),
+            ):
+                subprocess.run(
+                    ("openssl", *command),
+                    cwd=cert_dir,
+                    capture_output=True,
+                    timeout=15,
+                    check=True,
+                )
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert_dir / "server.pem", cert_dir / "server.key")
+            with (
+                loopback_server(tls_context=context) as (server, url),
+                TemporaryDirectory() as profiles,
+            ):
+                profile = self.write_profile(profiles, self.profile(url))
+                # An unverifiable CA bundle fails before connecting.
+                code, stdout, stderr = run_cli(
+                    "--profile", profile, "--ca-bundle", str(cert_dir / "missing.pem")
+                )
+                self.assertEqual((code, stdout), (1, ""), stderr)
+                self.assertIn("TLS CA bundle is missing or invalid", stderr)
+                self.assertEqual(server.requests, [])
+                # A verified HTTPS profile request succeeds with explicit trust.
+                code, stdout, stderr = run_cli(
+                    "--profile", profile, "--ca-bundle", str(cert_dir / "ca.pem")
+                )
+                self.assertEqual(code, 0, stderr)
+                self.assertIn("Root: object", stdout)
+                self.assertEqual(len(server.requests), 1)
+                # A cleartext profile rejects --ca-bundle outright.
+                with loopback_server() as (_server, http_url):
+                    plain = self.write_profile(
+                        profiles, self.profile(http_url), name="plain.json"
+                    )
+                    code, stdout, stderr = run_cli(
+                        "--profile", plain, "--ca-bundle", str(cert_dir / "ca.pem")
+                    )
+                    self.assertEqual((code, stdout), (2, ""), stderr)
+                    self.assertIn(
+                        "--ca-bundle requires an HTTPS URL and a valid path", stderr
+                    )
 
 
 if __name__ == "__main__":

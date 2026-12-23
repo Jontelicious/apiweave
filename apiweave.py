@@ -50,6 +50,7 @@ from openapi_reader import (
     read_local_bytes,
 )
 from openapi_reader import text as safe_text
+from request_profiles import ProfileError, parse_request_profile
 from response_snapshot import (
     DEFAULT_MAX_ITEMS,
     MAX_SNAPSHOT_BYTES,
@@ -137,6 +138,30 @@ URL_DISPLAY_OPTIONS = {"json_path", "depth", "max_items"}
 # Snapshot requests may neither select a subtree nor hide the body, so the
 # saved response is exactly the document that was validated and displayed.
 URL_SNAPSHOT_REJECTED_OPTIONS = ("header", "header_env", "json_path", "headers_only")
+# Options that --profile accepts alongside its file. The request fields
+# themselves come from the profile; the request-construction options below
+# would duplicate or override them and are rejected outright.
+PROFILE_REQUEST_OPTIONS = {
+    "timeout",
+    "max_response_size",
+    "ca_bundle",
+    "header_env",
+    "show_body",
+    "show_headers",
+    "headers_only",
+    "json_path",
+    "depth",
+    "max_items",
+    "save_response",
+}
+PROFILE_CONFLICTING_OPTIONS = (
+    "url",
+    "method",
+    "param",
+    "header",
+    "json",
+    "json_file",
+)
 MAX_DISPLAY_ITEMS = 1000
 MAX_URL_BYTES = 8 * 1024
 MAX_HEADER_BYTES = 16 * 1024
@@ -180,7 +205,7 @@ SENSITIVE_RESPONSE_HEADERS = {
     "www-authenticate",
 }
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -1209,9 +1234,9 @@ def run_request(
     return 1
 
 
-def url_request_target(url, params):
+def url_request_target(url, params, *, url_option="--url", param_option="--param"):
     if len(url) > MAX_URL_BYTES or not re.fullmatch(r"[!-~]+", url):
-        raise ValueError("--url must be an ASCII URL of at most 8 KiB")
+        raise ValueError(f"{url_option} must be an ASCII URL of at most 8 KiB")
     try:
         target = urlsplit(url)
         if target.scheme not in {"http", "https"} or "#" in url:
@@ -1239,7 +1264,7 @@ def url_request_target(url, params):
             raise ValueError
     except ValueError:
         raise ValueError(
-            "--url requires HTTP or HTTPS, a valid host and port, "
+            f"{url_option} requires HTTP or HTTPS, a valid host and port, "
             "and no credentials or fragment"
         ) from None
 
@@ -1252,18 +1277,22 @@ def url_request_target(url, params):
             r"%(?![0-9a-f]{2})|%(?:[01][0-9a-f]|7f)", path + "?" + query, re.IGNORECASE
         )
     ):
-        raise ValueError("--url path or query contains invalid characters or escapes")
+        raise ValueError(
+            f"{url_option} path or query contains invalid characters or escapes"
+        )
 
     if len(params) > MAX_URL_FIELDS or sum(map(len, params)) > MAX_URL_BYTES:
-        raise ValueError("--param exceeds the count or request-target limit")
+        raise ValueError(f"{param_option} exceeds the count or request-target limit")
     pairs = []
     for index, param in enumerate(params, start=1):
         key, equals, value = param.partition("=")
         if not key or not equals:
-            raise ValueError(f"--param #{index} must be KEY=VALUE with a nonempty key")
+            raise ValueError(
+                f"{param_option} #{index} must be KEY=VALUE with a nonempty key"
+            )
         if any(category(char) in {"Cc", "Cf", "Cs"} for char in key + value):
             raise ValueError(
-                f"--param #{index} contains a control or invalid character"
+                f"{param_option} #{index} contains a control or invalid character"
             )
         pairs.append((key, value))
     if pairs:
@@ -1274,13 +1303,13 @@ def url_request_target(url, params):
     return target, request_target
 
 
-def url_request_headers(scheme, literal, environment):
+def url_request_headers(scheme, literal, environment, *, literal_option="--header"):
     if len(literal) + len(environment) > MAX_URL_FIELDS:
         raise ValueError("Specify at most 32 custom headers")
     custom = {}
     size = 0
     for inputs, option, separator in (
-        (literal, "--header", ":"),
+        (literal, literal_option, ":"),
         (environment, "--header-env", "="),
     ):
         for index, item in enumerate(inputs, start=1):
@@ -1329,15 +1358,8 @@ def url_request_headers(scheme, literal, environment):
     }
 
 
-def url_request_json(inline, filename):
-    option = "--json-file" if filename is not None else "--json"
-    try:
-        if filename is not None:
-            body = read_local_bytes(filename, REQUEST_MAX_BODY_BYTES, ResponseError)
-        else:
-            body = inline.encode("utf-8")
-    except (OSError, ValueError):
-        raise ValueError(f"{option} must supply readable UTF-8 JSON") from None
+def validate_request_json_body(body, option):
+    """Validate serialized request-body bytes with the established limits."""
     if len(body) > REQUEST_MAX_BODY_BYTES:
         raise ValueError(f"{option} body exceeds the 64 KiB limit")
     try:
@@ -1349,6 +1371,18 @@ def url_request_json(inline, filename):
     except ValueError:
         raise ValueError(f"{option} must contain valid UTF-8 JSON") from None
     return body
+
+
+def url_request_json(inline, filename):
+    option = "--json-file" if filename is not None else "--json"
+    try:
+        if filename is not None:
+            body = read_local_bytes(filename, REQUEST_MAX_BODY_BYTES, ResponseError)
+        else:
+            body = inline.encode("utf-8")
+    except (OSError, ValueError):
+        raise ValueError(f"{option} must supply readable UTF-8 JSON") from None
+    return validate_request_json_body(body, option)
 
 
 def redacted_header_value(name, value):
@@ -1656,44 +1690,36 @@ def run_url_request(
     return 1
 
 
-def run_url_mode(parser, args):
-    if (
-        args.keys()
-        - URL_ONLY_OPTIONS
-        - URL_DISPLAY_OPTIONS
-        - {
-            "url",
-            "param",
-            "json",
-            "save_response",
-        }
-    ):
-        parser.usage_error("--url accepts only general-purpose request options")
+def validate_shared_request_options(parser, args, mode_option, extra_singles, method):
+    """Validate the request options shared by --url and --profile.
+
+    Diagnostics and their order match the established --url behaviour;
+    mode_option only names the mode in messages. Returns the display options
+    and the selected snapshot destination, all validated before any network
+    activity.
+    """
     snapshots = args.get("save_response", ())
     if len(snapshots) > 1:
         parser.usage_error("--save-response may be specified only once")
     if (
-        len(args["url"]) != 1
-        or args.get("show_body", 0) > 1
+        args.get("show_body", 0) > 1
         or args.get("show_headers", 0) > 1
         or args.get("headers_only", 0) > 1
         or any(
             len(args.get(name, ())) > 1
             for name in (
-                "method",
-                "json",
-                "json_file",
                 "timeout",
                 "max_response_size",
                 "ca_bundle",
                 "json_path",
                 "depth",
                 "max_items",
+                *extra_singles,
             )
         )
     ):
         parser.usage_error(
-            "Specify --url and each single-value request option only once"
+            f"Specify {mode_option} and each single-value request option only once"
         )
     headers_only = bool(args.get("headers_only"))
     if headers_only:
@@ -1709,9 +1735,8 @@ def run_url_mode(parser, args):
                     f"--{name.replace('_', '-')} affects structural rendering only "
                     "and cannot be combined with --show-body"
                 )
-    method = args.get("method", ("GET",))[0]
     if snapshots and method != "GET":
-        parser.usage_error("--save-response with --url requires a GET request")
+        parser.usage_error(f"--save-response with {mode_option} requires a GET request")
     if snapshots:
         for name in URL_SNAPSHOT_REJECTED_OPTIONS:
             if name in args:
@@ -1740,6 +1765,42 @@ def run_url_mode(parser, args):
         max_items = args["max_items"][0]
         if not 1 <= max_items <= MAX_DISPLAY_ITEMS:
             parser.usage_error(f"--max-items must be between 1 and {MAX_DISPLAY_ITEMS}")
+    return (
+        headers_only,
+        timeout,
+        max_response_mib,
+        json_path,
+        depth,
+        max_items,
+        snapshots[0] if snapshots else None,
+    )
+
+
+def run_url_mode(parser, args):
+    if (
+        args.keys()
+        - URL_ONLY_OPTIONS
+        - URL_DISPLAY_OPTIONS
+        - {
+            "url",
+            "param",
+            "json",
+            "save_response",
+        }
+    ):
+        parser.usage_error("--url accepts only general-purpose request options")
+    method = args.get("method", ("GET",))[0]
+    (
+        headers_only,
+        timeout,
+        max_response_mib,
+        json_path,
+        depth,
+        max_items,
+        save_response,
+    ) = validate_shared_request_options(
+        parser, args, "--url", ("url", "method", "json", "json_file"), method
+    )
     inline = args.get("json", (None,))[0]
     filename = args.get("json_file", (None,))[0]
     if inline is not None and filename is not None:
@@ -1778,7 +1839,99 @@ def run_url_mode(parser, args):
         depth=depth,
         max_items=max_items,
         headers_only=headers_only,
-        save_response=snapshots[0] if snapshots else None,
+        save_response=save_response,
+    )
+
+
+def run_profile_mode(parser, args):
+    """Execute exactly one request from a local JSON request profile.
+
+    The profile supplies the request fields; execution, reporting and every
+    protection come from the existing URL request path.
+    """
+    if len(args["profile"]) != 1:
+        parser.usage_error("--profile may be specified only once")
+    conflicts = [
+        f"--{name.replace('_', '-')}"
+        for name in PROFILE_CONFLICTING_OPTIONS
+        if name in args
+    ]
+    if conflicts:
+        parser.usage_error("--profile cannot be combined with " + ", ".join(conflicts))
+    if args.keys() - PROFILE_REQUEST_OPTIONS - {"profile"}:
+        parser.usage_error("--profile accepts only general-purpose request options")
+    try:
+        profile = parse_request_profile(
+            args["profile"][0],
+            url_methods=URL_METHODS,
+            json_body_methods=JSON_BODY_METHODS,
+        )
+    except ProfileError as error:
+        parser.usage_error(str(error))
+    (
+        headers_only,
+        timeout,
+        max_response_mib,
+        json_path,
+        depth,
+        max_items,
+        save_response,
+    ) = validate_shared_request_options(parser, args, "--profile", (), profile.method)
+    if save_response is not None and profile.headers:
+        # Profile-defined headers are custom headers; snapshot eligibility
+        # treats them exactly like literal --header input.
+        parser.usage_error("--save-response cannot be combined with profile headers")
+    ca_bundle = args.get("ca_bundle", (None,))[0]
+    body = None
+    if profile.json_bytes is not None:
+        # The original JSON source bytes of request.json are transmitted:
+        # numeric spellings and internal whitespace are preserved, and the
+        # established request-body validator bounds and re-validates them.
+        try:
+            body = validate_request_json_body(profile.json_bytes, "Profile JSON")
+        except ValueError as error:
+            parser.usage_error(str(error))
+    try:
+        target, path = url_request_target(
+            profile.url,
+            [f"{name}={value}" for name, value in profile.params],
+            url_option="Profile request url",
+            param_option="Profile parameter",
+        )
+        if ca_bundle is not None and (
+            target.scheme != "https" or not ca_bundle or "\0" in ca_bundle
+        ):
+            raise ValueError("--ca-bundle requires an HTTPS URL and a valid path")
+        headers = url_request_headers(
+            target.scheme,
+            # NAME:VALUE keeps the shared validator's accounting exact; the
+            # "NAME: VALUE" spelling would charge the profile an extra space
+            # byte that --url input spends on its own separator.
+            [f"{name}:{value}" for name, value in profile.headers],
+            args.get("header_env", ()),
+            literal_option="Profile header",
+        )
+    except ValueError as error:
+        parser.usage_error(str(error))
+    if body is not None:
+        headers.setdefault("content-type", "application/json")
+    print(render_banner(sys.stderr), end="\n\n", file=sys.stderr)
+    return run_url_request(
+        target,
+        path,
+        method=profile.method,
+        headers=headers,
+        body=body,
+        timeout=timeout,
+        ca_bundle=ca_bundle,
+        show_body=bool(args.get("show_body")),
+        show_headers=bool(args.get("show_headers")),
+        max_response_bytes=max_response_mib * MIB,
+        json_path=json_path,
+        depth=depth,
+        max_items=max_items,
+        headers_only=headers_only,
+        save_response=save_response,
     )
 
 
@@ -1794,6 +1947,7 @@ def main(argv=None):
             "  apiweave --html examples/page.html --tables\n"
             "  apiweave --openapi examples/openapi.json --openapi-method GET\n"
             "  apiweave --url http://127.0.0.1:8080/items --param page=1\n"
+            "  apiweave --profile examples/request-pikachu.json\n"
             "  apiweave --limit 2  # Network-active PokéAPI workflow\n"
             "From the checkout, use python apiweave.py in place of apiweave."
         ),
@@ -1864,6 +2018,16 @@ def main(argv=None):
         help="Send one request to an explicitly authorized HTTP or HTTPS endpoint",
     )
     modes.add_argument(
+        "--profile",
+        type=file_path,
+        action="append",
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Execute exactly one request from a local JSON request profile "
+        "(schema apiweave-request-v1); inspect and trust a profile before "
+        "running it, because execution initiates network activity",
+    )
+    modes.add_argument(
         "--read-json",
         action="append",
         type=file_path,
@@ -1932,7 +2096,7 @@ def main(argv=None):
         metavar="POINTER",
         default=argparse.SUPPRESS,
         help="Select a JSON Pointer, including '' for root (requires --read-json, "
-        "--read-response, --compare-json, or --url)",
+        "--read-response, --compare-json, --url, or --profile)",
     )
     json_group.add_argument(
         "--json-",
@@ -1948,7 +2112,7 @@ def main(argv=None):
         metavar="N",
         default=argparse.SUPPRESS,
         help="Structural display depth, 0-10; selected root is 0 (default: 2; "
-        "requires --read-json, --read-response, or --url)",
+        "requires --read-json, --read-response, --url, or --profile)",
     )
     json_group.add_argument(
         "--max-items",
@@ -1957,8 +2121,8 @@ def main(argv=None):
         metavar="N",
         default=argparse.SUPPRESS,
         help=f"Array entries shown per array, 1-{MAX_DISPLAY_ITEMS} "
-        f"(default: {DEFAULT_MAX_ITEMS}; requires --url, --read-json, "
-        "or --read-response)",
+        f"(default: {DEFAULT_MAX_ITEMS}; requires --url, --profile, "
+        "--read-json, or --read-response)",
     )
     html_group = parser.add_argument_group("HTML extraction and export")
     html_group.add_argument(
@@ -2021,6 +2185,7 @@ def main(argv=None):
     request_group = parser.add_argument_group("Demo request options")
     request_group.add_argument(
         "--param",
+        "--p",
         action="append",
         metavar="KEY=VALUE",
         default=argparse.SUPPRESS,
@@ -2050,12 +2215,13 @@ def main(argv=None):
         metavar="FILE",
         default=argparse.SUPPRESS,
         help="Save a response snapshot to a new JSON file: the JSON response of "
-        "a demo --request, or of a --url GET. With --url the response must be "
-        "2xx except 206 with exactly one valid JSON Content-Type field and a "
-        "nonempty JSON body of at most 64 KiB; the complete snapshot must fit "
-        "in 512 KiB and keeps full response values. With --url it cannot be "
-        "combined with other methods, --header, --header-env, --json-path, or "
-        "--headers-only",
+        "a demo --request, or of a --url or --profile GET. With --url or "
+        "--profile the response must be 2xx except 206 with exactly one valid "
+        "JSON Content-Type field and a nonempty JSON body of at most 64 KiB; "
+        "the complete snapshot must fit in 512 KiB and keeps full response "
+        "values. It cannot be combined with other methods, --header, "
+        "--header-env, --json-path, or --headers-only, nor with a profile "
+        "that defines custom headers",
     )
     # Keep the existing --save-response abbreviation now that --select exists.
     request_group.add_argument(
@@ -2068,10 +2234,12 @@ def main(argv=None):
     )
     url_group = parser.add_argument_group(
         "General-purpose request options",
-        "Requires --url. Also accepts the shared --param and --json options, and "
-        "--save-response for a GET whose response is 2xx except 206 with exactly "
-        "one valid JSON Content-Type field and a nonempty JSON body of at most "
-        "64 KiB.",
+        "Requires --url or --profile; --method, --header, and --json-file apply "
+        "only to --url. With --url, also accepts the shared --param and --json "
+        "options. --save-response saves a snapshot of a --url or headerless "
+        "--profile GET whose response is 2xx except 206 with exactly one valid "
+        "JSON Content-Type field and a nonempty JSON body of at most 64 KiB; "
+        "--show-body, --show-headers, --depth, and --max-items remain usable.",
     )
     url_group.add_argument(
         "--method",
@@ -2122,7 +2290,7 @@ def main(argv=None):
         type=int,
         metavar="N",
         default=argparse.SUPPRESS,
-        help=f"Response body limit in MiB, 1-{MAX_RESPONSE_MIB} (default: {DEFAULT_MAX_RESPONSE_MIB}; once, with --url only)",
+        help=f"Response body limit in MiB, 1-{MAX_RESPONSE_MIB} (default: {DEFAULT_MAX_RESPONSE_MIB}; once, with --url or --profile)",
     )
     # Keep the established --max-response-size prefixes that --max-items
     # would otherwise make ambiguous.
@@ -2204,8 +2372,10 @@ def main(argv=None):
         return 0
     if "url" in args:
         return run_url_mode(parser, args)
+    if "profile" in args:
+        return run_profile_mode(parser, args)
     if URL_ONLY_OPTIONS & args.keys():
-        parser.usage_error("General-purpose request options require --url")
+        parser.usage_error("General-purpose request options require --url or --profile")
     metadata = args.get("metadata")
     if metadata:
         if len(metadata) != 1 or args.keys() != {"metadata"}:
@@ -2309,14 +2479,16 @@ def main(argv=None):
     max_items_values = args.get("max_items", ())
     # Pointer selection and display limits have different eligibility contracts.
     if depths and not (read_json or read_response):
-        parser.usage_error("--depth requires --read-json, --read-response, or --url")
+        parser.usage_error(
+            "--depth requires --read-json, --read-response, --url, or --profile"
+        )
     if json_paths and not (read_json or read_response or compare_json):
         parser.usage_error(
-            "--json-path requires --read-json, --read-response, --compare-json, or --url"
+            "--json-path requires --read-json, --read-response, --compare-json, --url, or --profile"
         )
     if max_items_values and not (read_json or read_response):
         parser.usage_error(
-            "--max-items requires --url, --read-json, or --read-response"
+            "--max-items requires --url, --profile, --read-json, or --read-response"
         )
     if len(json_paths) > 1 or len(depths) > 1 or len(max_items_values) > 1:
         parser.usage_error("Specify each JSON navigation option only once")
@@ -2361,7 +2533,7 @@ def main(argv=None):
     if len(snapshots) > 1:
         parser.usage_error("--save-response may be specified only once")
     if snapshots and operation is None:
-        parser.usage_error("--save-response requires --request or --url")
+        parser.usage_error("--save-response requires --request, --url, or --profile")
     pokeapi_options = {"limit", "offset", "export_json", "inspect"}
     if (openapi is not None or request is not None) and pokeapi_options & args.keys():
         mode = "--request" if request is not None else "--openapi"

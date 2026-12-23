@@ -6,9 +6,9 @@ APIWeave is a Python terminal toolkit for multi-step API demonstrations,
 individual requests to authorized HTTP and HTTPS endpoints, response inspection,
 and offline analysis of JSON, OpenAPI, HTML and website metadata.
 
-**Latest release:** [v1.12.0 — URL Response Snapshots](https://github.com/Jontelicious/apiweave/releases/tag/v1.12.0)
+**Latest release:** [v1.13.0 — Reusable Request Profiles](https://github.com/Jontelicious/apiweave/releases/tag/v1.13.0)
 
-![APIWeave v1.12.0 terminal banner](docs/banner.png)
+![APIWeave terminal banner](docs/banner.png)
 
 ## Quick Start
 
@@ -90,6 +90,7 @@ The first command follows the first species in the requested page.
 - [Setup on Linux](#setup-on-linux)
 - [Usage and command reference](#usage)
 - [General-purpose HTTP requests](#general-purpose-http-requests)
+- [Request profiles](#request-profiles)
 - [Manual demo requests and snapshots](#manual-demo-requests)
 - [Offline JSON inspection and navigation](#offline-json-inspection-and-navigation)
 - [Offline JSON comparison](#offline-json-comparison)
@@ -109,9 +110,12 @@ The first command follows the first species in the requested page.
 - General-purpose HTTP and HTTPS requests with `--url`: custom headers,
   environment-sourced credentials over HTTPS, JSON bodies, and bounded response
   inspection.
-- Response output control with `--url`: `--headers-only` for header-only
-  display, and `--json-path`, `--depth` and `--max-items` for JSON display
-  control, shared with offline JSON inspection.
+- Reusable JSON request profiles with `--profile`: execute exactly one
+  validated `apiweave-request-v1` request definition through the same
+  general-purpose request path, its protections, and its output controls.
+- Response output control with `--url` and `--profile`: `--headers-only` for
+  header-only display, and `--json-path`, `--depth` and `--max-items` for JSON
+  display control, shared with offline JSON inspection.
 - PokéAPI evolution-chain workflow with response caching, metadata inspection,
   and optional JSON export.
 - Fixed public demo requests (JSONPlaceholder, Postman Echo) with automatic
@@ -167,12 +171,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.12.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.13.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.12.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.13.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -214,6 +218,7 @@ python apiweave.py --url 'http://127.0.0.1:8080/items' --show-body
 python apiweave.py --url 'http://127.0.0.1:8080/items' --show-headers
 python apiweave.py --url 'http://127.0.0.1:8080/items' --headers-only
 python apiweave.py --url 'http://127.0.0.1:8080/items' --json-path /data/0 --depth 1
+python apiweave.py --profile examples/request-pikachu.json
 ```
 
 By default, the client sends a GET and shows response metadata. For JSON
@@ -253,14 +258,16 @@ python apiweave.py --help
 - `--request OPERATION`: send one fixed public demo GET or POST and show response metadata.
 - `--url URL`: send one request to an authorized API. See [General-purpose HTTP
   requests](#general-purpose-http-requests) for its options.
-- `--max-response-size N`: set the `--url` response body limit to an integer
-  from 1 through 16 MiB. Defaults to 1 MiB. Specify at most once.
+- `--profile FILE`: execute exactly one request from a local JSON request
+  profile. See [Request profiles](#request-profiles) for the schema and rules.
+- `--max-response-size N`: set the `--url` or `--profile` response body limit
+  to an integer from 1 through 16 MiB. Defaults to 1 MiB. Specify at most once.
 - `--param KEY=VALUE`: repeat to add query parameters with `--url` or `--request postman-echo`.
 - `--json VALUE`: send inline JSON with `--url`. `--request postman-echo-post`
   requires one JSON object and does not accept `--param`.
 - `--save-response FILE`: save a response snapshot to a new file. Use once with
-  `--request`, or with `--url` for a `GET` request whose response is nonempty
-  JSON up to 64 KiB.
+  `--request`, or with a `--url` or headerless `--profile` GET request whose
+  response is nonempty JSON up to 64 KiB.
 - `--read-response FILE`: inspect a saved response snapshot offline.
 - `--compare-responses BEFORE AFTER`: compare two saved response snapshots offline.
 - `--compare-json BEFORE AFTER`: compare two local JSON documents offline.
@@ -268,21 +275,21 @@ python apiweave.py --help
   whole document.
 - `--read-json FILE`: inspect one local JSON object, array or scalar offline.
 - `--json-path POINTER`: select a value with `--read-json`, `--read-response`,
-  `--compare-json`, or `--url`.
+  `--compare-json`, `--url`, or `--profile`.
   An explicitly supplied empty pointer (`--json-path ''`) selects the root.
 - `--depth N`: limit structural display nesting to `0–10`, default `2`.
-  Requires `--read-json`, `--read-response`, or `--url`. The selected root is
-  depth `0`. Affects structural rendering only; cannot be combined with
-  `--show-body`.
+  Requires `--read-json`, `--read-response`, `--url`, or `--profile`. The
+  selected root is depth `0`. Affects structural rendering only; cannot be
+  combined with `--show-body`.
 - `--max-items N`: limit array entries shown per array, `1–1000`, default `10`.
-  Requires `--url`, `--read-json`, or `--read-response`. Affects structural
-  rendering only; cannot be combined with `--show-body`. Neither `--depth`
-  nor `--max-items` rejects non-JSON responses; only JSON Pointer navigation
-  requires a JSON response.
-- `--headers-only`: with `--url`, display only response metadata and
-  final-response headers. Suppresses body and JSON display; cannot be combined
-  with `--show-body`, `--show-headers`, `--json-path`, `--depth`, or
-  `--max-items`.
+  Requires `--url`, `--profile`, `--read-json`, or `--read-response`. Affects
+  structural rendering only; cannot be combined with `--show-body`. Neither
+  `--depth` nor `--max-items` rejects non-JSON responses; only JSON Pointer
+  navigation requires a JSON response.
+- `--headers-only`: with `--url` or `--profile`, display only response
+  metadata and final-response headers. Suppresses body and JSON display;
+  cannot be combined with `--show-body`, `--show-headers`, `--json-path`,
+  `--depth`, or `--max-items`.
 - `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network
   access. May be specified only once per invocation.
 - `--openapi-method METHOD`: with `--openapi`, show only operations with this
@@ -301,12 +308,12 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.12.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.13.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
 The no-argument PokéAPI workflow can send network requests. Explicit modes
-(`--url`, `--request`, `--openapi`, `--html`,
+(`--url`, `--profile`, `--request`, `--openapi`, `--html`,
 `--metadata`, `--read-json`, `--read-response`, `--compare-responses`, and
 `--compare-json`) are mutually
 exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
@@ -361,6 +368,7 @@ Use `apiweave` instead of `python apiweave.py` after installation.
 | Website metadata | `python apiweave.py --metadata robots examples/robots.txt` | None |
 | Help or version | `python apiweave.py --help` / `python apiweave.py --version` | None |
 | Authorized HTTP endpoint | `apiweave --url 'http://127.0.0.1:8080/items'` | Active |
+| Request profile | `python apiweave.py --profile examples/request-pikachu.json` | Active |
 | Fixed demo GET | `python apiweave.py --request jsonplaceholder-post` | Active |
 | PokéAPI chain | `python apiweave.py --limit 1` | Active, unless cached |
 
@@ -397,6 +405,9 @@ service information, or captured personal data.
 
 `examples/document.json` is a fictional library catalogue with nested records,
 arrays, scalar types, empty containers and keys that demonstrate pointer escaping.
+`examples/request-pikachu.json` is a non-sensitive `apiweave-request-v1`
+request profile for `--profile`; executing it contacts the public PokéAPI
+Pokémon resource.
 
 ### PokéAPI example output
 
@@ -404,7 +415,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.12.0                                   | o
+  o | APIWeave v1.13.0                                   | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -490,9 +501,9 @@ apiweave --url 'https://pokeapi.co/api/v2/pokemon/bulbasaur' --max-response-size
 ```
 
 Response output controls in live HTTP usage. `--headers-only` applies to
-`--url` only; `--json-path`, `--depth` and `--max-items` are the shared JSON
-controls, also available for offline JSON inspection (`--read-json`) and saved
-responses (`--read-response`):
+`--url` and `--profile`; `--json-path`, `--depth` and `--max-items` are the
+shared JSON controls, also available for offline JSON inspection
+(`--read-json`) and saved responses (`--read-response`):
 
 ```bash
 apiweave --url https://pokeapi.co/api/v2/pokemon/pikachu --headers-only
@@ -564,7 +575,8 @@ the trailer section. The client accepts spaces and horizontal tabs around
 
 `--url` accepts up to 1 MiB (1,048,576 bytes) of response body by default. Use
 `--max-response-size N` once to select an integer limit from 1 through 16 MiB.
-This option works only with `--url`. Invalid use exits `2` before networking.
+This option works with `--url` and `--profile`. Invalid use exits `2` before
+networking.
 A body over the selected limit exits `1` with `Response body exceeds the N MiB
 limit.` and no body output. A valid oversized `Content-Length` is rejected
 before the body read. Chunk framing metadata has a separate 64 KiB limit.
@@ -608,8 +620,9 @@ JSON exceeds its limit or if a text or binary body exceeds the 64 KiB raw
 display limit. The escaped preview of invalid JSON is also limited to bodies
 of at most 64 KiB.
 
-Add `--show-headers` (once, with `--url` only) to display the headers of the
-final response before any body output. Because redirects are not followed, the
+Add `--show-headers` (once, with `--url` or `--profile`) to display the headers
+of the final response before any body output. Because redirects are not
+followed, the
 displayed headers are always the final response received; informational 1xx
 header sections are never shown. Repeated header fields appear as separate
 lines, and fields print in sorted name order for readability. Header order
@@ -664,6 +677,105 @@ from response bodies.
 Exit codes: `0` for a successfully processed 2xx response, `1` for non-2xx
 responses or runtime failures, and `2` for invalid request arguments. HTTP
 errors still show status and any bounded response inspection available.
+
+## Request profiles
+
+A request profile is a local JSON file that defines exactly one HTTP request.
+`--profile FILE` validates the file and executes that one request through the
+same general-purpose request path as `--url`, with the same protections,
+reporting, and output controls. The repository contains a non-sensitive
+example that targets the documented PokéAPI Pokémon resource:
+
+```bash
+python apiweave.py --profile examples/request-pikachu.json
+```
+
+Running a profile initiates network activity toward the destination written in
+the file. Treat a profile file as an executable request definition: read and
+trust it before executing it, the same way you would read a shell script.
+Only use authorized destinations. Do not put secrets in profiles: profile
+contents are transmitted to the destination. The credential-name filter on
+profile headers recognizes known names only and is not comprehensive secret
+detection.
+
+### Profile schema
+
+A profile is strict UTF-8 JSON with exactly two top-level fields, `schema` and
+`request`:
+
+```json
+{
+  "schema": "apiweave-request-v1",
+  "request": {
+    "method": "GET",
+    "url": "https://pokeapi.co/api/v2/pokemon/pikachu",
+    "params": [],
+    "headers": {
+      "Accept": "application/json"
+    }
+  }
+}
+```
+
+Supported `request` fields:
+
+- `url` (required string): an HTTP or HTTPS URL under the same rules as
+  `--url`, including the 8 KiB request-target limit and the rejection of
+  credentials, fragments and invalid escapes.
+- `method` (optional string, default `GET`): one of the supported methods
+  `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, `DELETE`.
+- `params` (optional array): each entry is a two-element array of the
+  parameter name and value. Ordering and repeated names are preserved, and
+  the pairs pass through the same encoding path as `--param`. A parameter
+  name cannot contain `=`, because that sign is the `KEY=VALUE` separator.
+- `headers` (optional object): maps header names to nonsecret string values.
+  Profile headers go through the same validation as `--header`: reserved
+  transport headers and credential-like names are rejected, names must be
+  distinct ignoring case, and the combined 32-field / 16 KiB caps include any
+  `--header-env` values.
+- `json` (optional): any native JSON value, including an explicit `null`.
+  Only `POST`, `PUT`, and `PATCH` accept it. A missing `json` field sends no
+  body; `"json": null` sends the JSON document `null`. The value's original
+  JSON source bytes are transmitted: internal whitespace and numeric
+  representation, including exponent forms and full decimal precision, are
+  preserved exactly. Those bytes count toward the established 64 KiB
+  request-body limit and pass the same strict JSON validation as `--json`
+  bodies.
+
+Unknown fields, wrong types, unknown schema identifiers, and incompatible
+method/body combinations are rejected. Duplicate JSON keys, non-finite
+numbers, malformed UTF-8, and excessive nesting are rejected by the same
+strict decoder the offline modes use. The complete profile file is limited to
+128 KiB and must be a regular local file. Every configuration failure exits
+`2` with a terminal-safe diagnostic before any network activity, and errors
+never echo profile values or keys.
+
+### Request definitions versus execution options
+
+The profile defines the request: URL, method, parameters, headers, and body.
+The command line defines how it executes: `--timeout`, `--max-response-size`,
+`--ca-bundle`, `--header-env`, `--show-body`, `--show-headers`,
+`--headers-only`, `--json-path`, `--depth`, `--max-items`, and
+`--save-response` all work with `--profile` under their existing rules.
+There is no merging or overriding: `--url`, `--method`, `--param`, `--header`,
+`--json`, and `--json-file` are rejected alongside `--profile`, and a repeated
+`--profile` exits `2`.
+
+Credentials stay explicit at runtime: pass `--header-env NAME=ENV_VAR` to read
+a header value from an environment variable (HTTPS only). Profiles cannot
+substitute environment variables or read credentials at runtime, so do not
+store secrets in profile contents. A
+profile containing nonempty custom headers cannot save response snapshots;
+the same restriction that applies to `--header` applies to profile headers,
+and duplicate header names against `--header-env` values are rejected
+ignoring case. Other snapshot rules are unchanged: `GET` only, one snapshot
+destination, and the eligible-response requirements documented under
+[General-purpose response snapshots](#general-purpose-response-snapshots).
+
+Structural output works the same way as with `--url`:
+`--json-path /moves --max-items 5` selects and bounds the display of a JSON
+Pointer subtree, `--headers-only` shows metadata and final-response headers
+only, and `--show-body` renders the escaped body.
 
 ## Manual demo requests
 
@@ -752,7 +864,7 @@ python apiweave.py --request postman-echo-post --json '{"topic":"API testing"}' 
 ```
 
 `--save-response` works with all three demo operations and with general-purpose
-`GET` requests made with `--url`. A snapshot is a
+`GET` requests made with `--url` or a headerless `--profile` GET. A snapshot is a
 processed JSON record, not a raw HTTP capture or a PokéAPI evolution export.
 It contains `schema` (`apiweave-response-v1`), `apiweave_version`,
 `operation`, `metadata`, and `response`. For demo operations, the `response`
@@ -796,11 +908,14 @@ Saving is opt-in and prints a warning first: the complete response JSON,
 including its values, is persisted and may contain sensitive information.
 Nothing in the response is sanitized or anonymized.
 
-- **Eligible requests**: `GET` only, with `--url`. `--param`, `--show-body`,
-  `--show-headers`, `--depth` and `--max-items` may be combined with it, and the
-  usual `--timeout`, `--ca-bundle` and `--max-response-size` controls apply.
-  Other methods, `--header`, `--header-env`, `--json-path`, `--headers-only`
-  and a repeated `--save-response` exit `2` before any network activity.
+- **Eligible requests**: `GET` only, with `--url` or a headerless
+  `--profile` request. `--param` (for `--url` requests), `--show-body`,
+  `--show-headers`, `--depth` and `--max-items` may be combined with it
+  (profile parameters come from the profile file), and the usual
+  `--timeout`, `--ca-bundle` and `--max-response-size` controls
+  apply. Other methods, `--header`, `--header-env`, `--json-path`,
+  `--headers-only`, a repeated `--save-response`, and profile-defined custom
+  headers exit `2` before any network activity.
 - **Eligible responses**: a `2xx` status other than `206`, exactly one valid
   JSON `Content-Type` field (`application/json` or `+json`, parameters such as
   `charset` allowed), and a nonempty body that is strictly validated UTF-8
@@ -1046,9 +1161,10 @@ have different markers. No input is changed; no cache, export or network
 request is made. These bounds are not comprehensive CPU or memory guarantees.
 
 Each option may appear once. `--json-path` requires `--read-json`,
-`--read-response`, `--compare-json`, or `--url`; `--depth` requires
-`--read-json`, `--read-response`, or `--url`; `--max-items` requires `--url`,
-`--read-json`, or `--read-response`; other modes and request, PokéAPI or
+`--read-response`, `--compare-json`, `--url`, or `--profile`; `--depth`
+requires `--read-json`, `--read-response`, `--url`, or `--profile`;
+`--max-items` requires `--url`, `--profile`, `--read-json`, or
+`--read-response`; other modes and request, PokéAPI or
 export options cannot be combined with them. Invalid combinations, malformed
 pointer syntax, invalid depth and invalid item counts exit `2` before input
 is read. Invalid documents or unresolved pointers exit `1` without partial
@@ -1386,7 +1502,7 @@ response fails validation, APIWeave fetches a fresh copy.
 
 ## Architecture
 
-APIWeave is a single-command terminal application with five flat modules.
+APIWeave is a single-command terminal application with six flat modules.
 `pyproject.toml` defines the setuptools build and `apiweave` console entry point;
 `apiweave.VERSION` supplies the distribution and application version:
 
@@ -1397,6 +1513,9 @@ APIWeave is a single-command terminal application with five flat modules.
 - `response_snapshot.py` — strict local JSON and snapshot validation, JSON
   Pointer navigation, bounded structural reading, and offline comparison of
   snapshots and plain JSON documents.
+- `request_profiles.py` — `apiweave-request-v1` request profile parsing:
+  bounded file reading, strict JSON decoding, and field validation. Execution
+  reuses the general-purpose request path; the module contains no HTTP logic.
 - `html_reader.py` — offline HTML inspection, extraction, and bounded reports.
 - `metadata_reader.py` — offline website metadata readers and bounded reports.
 
@@ -1451,6 +1570,34 @@ across stages, and structured functions with `try`/`except` error handling
 APIWeave does not retrieve the original school API flag.
 
 ## Changelog
+
+### v1.13.0
+
+- AW1300: add `--profile FILE`, a reusable local JSON request profile mode
+  (`apiweave-request-v1`). One invocation executes exactly one explicitly
+  selected request through the existing general-purpose request path, its
+  protections and its output controls (`--timeout`, `--max-response-size`,
+  `--ca-bundle`, `--header-env`, `--show-body`, `--show-headers`,
+  `--headers-only`, `--json-path`, `--depth`, `--max-items`,
+  `--save-response`).
+- Profile documents are strict UTF-8 JSON limited to 128 KiB, with `url`,
+  `method`, `params` (order and repeated names preserved), nonsecret
+  `headers`, and native `json` bodies (`POST`/`PUT`/`PATCH` only). A JSON
+  body is transmitted with its original source bytes, so numeric spellings
+  and internal whitespace survive the wire unchanged. Unknown fields,
+  duplicate keys, non-finite numbers, excessive nesting, invalid
+  parameters, and incompatible method/body combinations are rejected with
+  exit `2` before any network activity.
+- Credential values stay runtime-only: `--header-env NAME=ENV_VAR` reads
+  them from the environment at execution time; profiles hold no secrets and
+  APIWeave claims no comprehensive secret detection.
+- New `request_profiles.py` module parses and validates profiles; no second
+  request format, HTTP client, or workflow automation runner was added. The
+  historical `--p` abbreviation for `--param` is now an explicit alias so
+  it survives the new `--profile` prefix.
+- The `--save-response` and general-purpose request option diagnostics now
+  name `--profile` as a supporting mode.
+- `examples/request-pikachu.json` provides a non-sensitive profile example.
 
 ### v1.12.0
 
@@ -1548,6 +1695,15 @@ APIWeave does not retrieve the original school API flag.
 
 ## Python compatibility
 
+- AgentVM: v1.13.0 release-candidate verification on CPython 3.14.11: 220
+  passing regression tests; Ruff lint, Ruff formatting, and `git diff
+  --check` passed. The v1.13.0 wheel and source distribution were built from
+  the release candidate and verified in a fresh isolated installation:
+  version, help, `pip check`, loopback profile execution and transmitted
+  request-body bytes matched the source. Independent AW1300 review and its
+  R1/R2 corrections, including loopback whitespace regression and
+  ambient-environment checks, passed; a final CPython 3.12.15 verification
+  of the v1.13.0 candidate remains outstanding.
 - AgentVM: v1.12.0 release-candidate verification on CPython 3.14.11 and
   CPython 3.12.15: 208 passing regression tests on each interpreter; Ruff
   lint, Ruff formatting, and `git diff --check` passed. CPython 3.12.15 used
