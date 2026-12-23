@@ -1,21 +1,108 @@
-# APIWeave v1.12.0
+# APIWeave
 
 **API & Web Data Inspection Toolkit**
 
-APIWeave is a terminal tool for sending and inspecting individual requests to
-authorized HTTP and HTTPS endpoints with `--url`. It also inspects local API
-documentation, JSON, HTML, and website metadata, and demonstrates a live API
-request chain with PokéAPI.
+APIWeave is a Python terminal toolkit for multi-step API demonstrations,
+individual requests to authorized HTTP and HTTPS endpoints, response inspection,
+and offline analysis of JSON, OpenAPI, HTML and website metadata.
 
-The latest published release is [v1.11.0](https://github.com/Jontelicious/apiweave/releases/tag/v1.11.0),
-which adds response output controls: `--headers-only`, `--json-path` and
-`--depth` for live `--url` responses, and compact array rendering with
-`--max-items`. This checkout is the v1.12.0 release: it adds snapshots of
-general-purpose `GET` responses through `--save-response`, with capture,
-offline readback and comparison verified against a synthetic local fixture.
-Permanent Fedora installation is pending.
+**Latest release:** [v1.12.0 — URL Response Snapshots](https://github.com/Jontelicious/apiweave/releases/tag/v1.12.0)
 
-![APIWeave v1.8.1 terminal banner](docs/banner.png)
+![APIWeave v1.12.0 terminal banner](docs/banner.png)
+
+## Quick Start
+
+Requires Git, Python 3.11.5 or later, pip and virtual-environment support.
+Installation and live demonstrations require internet access. On Linux:
+
+```bash
+git clone https://github.com/Jontelicious/apiweave.git
+cd apiweave
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+apiweave --version
+```
+
+Run the original multi-step API demonstration:
+
+```bash
+apiweave --inspect
+```
+
+With the virtual environment active, `python apiweave.py --inspect` is an
+equivalent way to run the demonstration from the checkout.
+
+## Multi-step API demonstration
+
+This is the original Laboration 1 functionality, retained in the current
+application for instructors and other evaluators. It uses the public
+[PokéAPI](https://pokeapi.co/v2), not the school's original flag challenge.
+
+1. Retrieve the species list using `limit` and `offset` query parameters.
+2. Extract the selected species URL and retrieve its details.
+3. Extract the evolution-chain URL and retrieve the evolution family.
+
+Each subsequent operation uses data returned by the preceding response.
+To observe three fresh live requests rather than previously cached results,
+use a new temporary cache directory:
+
+```bash
+XDG_CACHE_HOME="$(mktemp -d)" apiweave --inspect
+```
+
+Example successful output for the default species, abbreviated to omit the
+banner and individual response metadata lines:
+
+```text
+[1/3] Loading species list...
+[ OK ] Selected bulbasaur (HTTP)
+[2/3] Loading species details...
+[ OK ] Found evolution-chain URL for bulbasaur (HTTP)
+[3/3] Loading evolution chain...
+[ OK ] Parsed evolution tree (HTTP)
+
+RESULT | Evolution family for bulbasaur
+bulbasaur
+`-- ivysaur
+    `-- venusaur
+```
+
+The `--inspect` option also reports HTTP metadata for each live stage.
+Cached results are explicitly labelled. See
+[How the requests depend on each other](#how-the-requests-depend-on-each-other)
+for the data flow, validation and cache behaviour.
+
+Try different query parameters, inspect a single public demonstration
+endpoint, or list the available options:
+
+```bash
+apiweave --limit 2 --offset 3 --inspect
+apiweave --url https://jsonplaceholder.typicode.com/posts/1
+apiweave --help
+```
+
+The first command follows the first species in the requested page.
+
+## Contents
+
+- [Features](#features)
+- [Setup on Linux](#setup-on-linux)
+- [Usage and command reference](#usage)
+- [General-purpose HTTP requests](#general-purpose-http-requests)
+- [Manual demo requests and snapshots](#manual-demo-requests)
+- [Offline JSON inspection and navigation](#offline-json-inspection-and-navigation)
+- [Offline JSON comparison](#offline-json-comparison)
+- [Offline OpenAPI inspection](#offline-openapi-inspection)
+- [Offline HTML inspection](#offline-html-inspection)
+- [Offline website metadata inspection](#offline-website-metadata-inspection)
+- [Multi-step request dependencies](#how-the-requests-depend-on-each-other)
+- [Architecture and testing](#architecture)
+- [Assignment and status](#assignment-and-status)
+- [Changelog](#changelog)
+- [Python compatibility](#python-compatibility)
+- [Troubleshooting](#troubleshooting)
+- [License](#license)
 
 ## Features
 
@@ -42,23 +129,6 @@ Permanent Fedora installation is pending.
   `llms.txt`, XML sitemaps and sitemap indexes, and HTTP response header captures.
 - Four direct runtime dependencies: `requests`, `beautifulsoup4`, `urllib3`,
   and `soupsieve`.
-
-## Assignment and status
-
-APIWeave began as Laboration 1, **Bygg ett verktyg som löser ett flerstegs-API**,
-in Programming for Penetration Testers. The coursework was submitted on
-21 December 2026 as v1.8.1. Development from v1.9.0 is independent of that
-submission.
-
-The coursework demo uses [PokéAPI](https://pokeapi.co/v2). On 14 December 2026
-the instructor clarified that a functioning alternative API demonstration is
-sufficient when the code fulfils its documented purpose. The three-stage
-PokéAPI workflow demonstrates the assignment's requirements: sequential
-requests (subsequent requests use URLs obtained from preceding responses),
-query parameters (`limit` and `offset`), JSON parsing, reuse of response data
-across stages, and structured functions with `try`/`except` error handling
-(see [How the requests depend on each other](#how-the-requests-depend-on-each-other)).
-APIWeave does not retrieve the original school API flag.
 
 ## Setup on Linux
 
@@ -1362,6 +1432,24 @@ dependencies and verify consistency between both files.
 Setuptools is a build-time dependency; Ruff and the test suite are not needed
 at runtime. Use an isolated environment for installation.
 
+## Assignment and status
+
+APIWeave began as Laboration 1, **Bygg ett verktyg som löser ett flerstegs-API**,
+in Programming for Penetration Testers. The coursework was submitted on
+21 December 2026 as [v1.8.1](https://github.com/Jontelicious/apiweave/releases/tag/v1.8.1).
+Development from v1.9.0 is independent of that submission. The original demonstration remains supported on main; the submitted
+tag is retained as a historical record, not a separately maintained edition.
+
+The coursework demo uses [PokéAPI](https://pokeapi.co/v2). On 14 December 2026
+the instructor clarified that a functioning alternative API demonstration is
+sufficient when the code fulfils its documented purpose. The three-stage
+PokéAPI workflow demonstrates the assignment's requirements: sequential
+requests (subsequent requests use URLs obtained from preceding responses),
+query parameters (`limit` and `offset`), JSON parsing, reuse of response data
+across stages, and structured functions with `try`/`except` error handling
+(see [How the requests depend on each other](#how-the-requests-depend-on-each-other)).
+APIWeave does not retrieve the original school API flag.
+
 ## Changelog
 
 ### v1.12.0
@@ -1464,8 +1552,13 @@ at runtime. Use an isolated environment for installation.
   CPython 3.12.15: 208 passing regression tests on each interpreter; Ruff
   lint, Ruff formatting, and `git diff --check` passed. CPython 3.12.15 used
   the existing project dependency directory through `PYTHONPATH`; it was not
-  a separately provisioned Python 3.12 environment. Permanent Fedora
-  installation remains pending.
+  a separately provisioned Python 3.12 environment. The v1.12.0 release wheel
+  and source distribution were built from the release commit and verified;
+  isolated installation, dependency check, historical snapshot readback and
+  loopback snapshot capture/comparison passed. Subsequent learner output
+  confirms installed v1.12.0 HTTPS snapshot capture, readback and comparison.
+  The permanent pipx dependency-check result and interpreter version for
+  v1.12.0 were not independently shown.
 - AgentVM: v1.11.0 release-candidate verification on CPython 3.14.11 and
   CPython 3.12.15: 201 passing regression tests on each interpreter; Ruff
   lint, Ruff formatting, and `git diff --check` passed; the offline wheel
