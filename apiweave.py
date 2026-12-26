@@ -10,15 +10,17 @@ import sys
 import tempfile
 import time
 from contextlib import closing, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from http import HTTPStatus
 from http.client import (
+    BadStatusLine,
     HTTPConnection,
     HTTPException,
     HTTPResponse,
     HTTPSConnection,
     IncompleteRead,
+    RemoteDisconnected,
     parse_headers,
 )
 from io import BufferedReader, StringIO
@@ -205,7 +207,7 @@ SENSITIVE_RESPONSE_HEADERS = {
     "www-authenticate",
 }
 
-VERSION = "1.13.0"
+VERSION = "1.14.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -261,6 +263,7 @@ class ResponseError(ValueError):
 # through this stream's readline().
 class RequestResponseStream(BufferedReader):
     reading_body = False
+    header_bytes_seen = False
     chunk_metadata_remaining = None
 
     def makefile(self, _mode):
@@ -272,6 +275,17 @@ class RequestResponseStream(BufferedReader):
             # Leave overlong lines intact for http.client's length check.
             if len(line) == size:
                 return line
+            if not line:
+                # A clean zero-byte peer close is a transport failure. It is
+                # an initial close only when no response bytes were seen:
+                # after headers started, the response is incomplete, which
+                # stays a validation failure.
+                if self.header_bytes_seen:
+                    raise ResponseError("Response headers were incomplete.")
+                raise RemoteDisconnected(
+                    "Remote end closed connection without response"
+                )
+            self.header_bytes_seen = True
             if not line.endswith(b"\n"):
                 raise ResponseError("Response headers were incomplete.")
             ending = b"\r\n" if line.endswith(b"\r\n") else b"\n"
@@ -340,6 +354,39 @@ class ResponseMetadata:
     decoded_bytes: int | None = None
 
 
+@dataclass(frozen=True)
+class HttpRequestResult:
+    """Structured outcome of one HTTP request execution.
+
+    metadata is present whenever an HTTP response and its status were
+    received, and None only for failures before a response, so a known HTTP
+    status survives later transport, timeout, or ingestion failures. The
+    successful property derives from metadata alone: 2xx received versus
+    not. has_json marks a complete, validated JSON document and data holds
+    that document, so an explicit JSON null (has_json=True, data=None) stays
+    distinct from absent JSON data (has_json=False). failure_kind is one of
+    'tls', 'timeout', 'transport', or 'validation', and failure carries its
+    safe diagnostic. Body bytes, response headers, and the parsed document
+    carry response payloads and are excluded from the generated repr.
+    Presentation and exit-status translation stay with the caller and never
+    change this outcome.
+    """
+
+    metadata: ResponseMetadata | None = None
+    body: bytes | None = field(default=None, repr=False)
+    headers: list | None = field(default=None, repr=False)
+    has_json: bool = False
+    data: object = field(default=None, repr=False)
+    failure_kind: str | None = None
+    failure: str | None = None
+
+    @property
+    def successful(self):
+        """True exactly when a 2xx final HTTP status was received."""
+        status = self.metadata.status if self.metadata is not None else None
+        return status is not None and 200 <= status < 300
+
+
 def colour_text(text, colour, stream):
     term = os.environ.get("TERM", "")
     true_colour = os.environ.get("COLORTERM", "").lower() in {"truecolor", "24bit"}
@@ -386,6 +433,71 @@ def report(label, message, colour=BLUE):
     print(f"{label} {message}", file=sys.stderr)
 
 
+def report_diagnostic(label, message, colour=BLUE):
+    """Write one diagnostic line; return False when the stream itself fails.
+
+    A failed diagnostic write is a presentation problem: it never changes a
+    structured HTTP outcome, and callers never report the write failure back
+    to the stream that already failed.
+    """
+    try:
+        report(label, message, colour)
+    except OSError:
+        return False
+    return True
+
+
+class Diagnostics:
+    """Invocation-scoped diagnostic sink that stops after a stream failure.
+
+    Every diagnostic of one URL, profile, or workflow invocation goes
+    through one instance: once a write fails, later writes are skipped
+    instead of retrying the broken stream. HTTP outcomes, classifications,
+    and ordering on a healthy stream stay untouched, and the instance dies
+    with the invocation, so no stream-failure state survives between
+    main() calls.
+    """
+
+    def __init__(self):
+        self.ok = True
+
+    def write(self, label, message, colour=BLUE):
+        if self.ok:
+            self.ok = report_diagnostic(label, message, colour)
+        return self.ok
+
+    def inspection(self, metadata):
+        if self.ok:
+            self.ok = report_inspection(metadata)
+        return self.ok
+
+
+def redirect_broken_stdout_to_devnull():
+    """Process-owned broken-pipe containment at the executable exit boundary.
+
+    Only the module entry boundary calls this after main() has returned, so
+    programmatic main() callers never lose their own output destination.
+    The temporary descriptor is closed even when fileno() is unavailable or
+    dup2() fails.
+    """
+    with suppress(OSError, ValueError, AttributeError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+
+
+def output_failure_message(error):
+    """Diagnostic for a failed stdout write; never a structured HTTP outcome.
+
+    Broken-pipe exit-flush containment lives only in the executable entry
+    boundary (run_console), never in reusable functions: a programmatic
+    main() caller keeps its own output destination.
+    """
+    return f"Could not write the response output: {error.strerror or 'write failed'}"
+
+
 def response_metadata(method, status, content_type, duration_ms, decoded_bytes):
     reason = ""
     with suppress(ValueError):
@@ -405,14 +517,13 @@ def response_metadata(method, status, content_type, duration_ms, decoded_bytes):
 
 def report_inspection(metadata):
     if metadata.source == "cache":
-        report("[INSPECT]", "cache | no HTTP request sent")
-        return
+        return report_diagnostic("[INSPECT]", "cache | no HTTP request sent")
     status = f"{metadata.status} {metadata.reason}".rstrip()
     media_type = metadata.media_type or "content type unavailable"
     size = "body size unavailable"
     if metadata.decoded_bytes is not None:
         size = f"{metadata.decoded_bytes} B decoded"
-    report(
+    return report_diagnostic(
         "[INSPECT]",
         f"{metadata.source} | {metadata.method} | {status} | {media_type} | "
         f"{metadata.duration_ms:.1f} ms | {size}",
@@ -597,7 +708,7 @@ def report_success(message, cached):
     report("[ OK ]", f"{message} ({source})", GREEN)
 
 
-def publish_new_file(path, text, *, mode=0o666):
+def publish_new_file(path, text, *, mode=0o666, reporter=None):
     directory = tempfile.TemporaryDirectory(dir=path.parent, prefix=".apiweave-")
     try:
         temporary = Path(directory.name) / "result.json"
@@ -618,7 +729,7 @@ def publish_new_file(path, text, *, mode=0o666):
             reason = "cleanup failed"
             if error.errno is not None:
                 reason = os.strerror(error.errno)
-            report(
+            (reporter or report)(
                 "[WARN]",
                 f"Could not clean up temporary files in {directory.name!a}: {reason}",
                 YELLOW,
@@ -934,8 +1045,11 @@ def read_bounded_body(response, max_body_bytes, *, check_declared_size=False):
     buffer = bytearray(max_body_bytes + 1)
     try:
         size = response.readinto(buffer)
-    except (HTTPException, ConnectionError):
-        raise ResponseError("Response body was incomplete or malformed.") from None
+    except (HTTPException, ConnectionError) as error:
+        # The cause stays chained so callers can tell an actual connection
+        # failure (a reset) from malformed or incomplete framing
+        # (IncompleteRead) when classifying the outcome.
+        raise ResponseError("Response body was incomplete or malformed.") from error
     if size > max_body_bytes:
         raise ResponseError(f"Response body exceeds the {limit} limit.")
     if expected_size is not None and size != expected_size:
@@ -1031,7 +1145,14 @@ def new_file_destination_error(path):
     return "The destination already exists."
 
 
-def save_response_snapshot(path, operation, metadata, data):
+def save_response_snapshot(path, operation, metadata, data, reporter=None):
+    """Save a response snapshot, or report why not.
+
+    reporter defaults to a standalone diagnostic write for the manual
+    demonstration path; the invocation-scoped URL request path passes its
+    own Diagnostics sink so a failed diagnostic stream is never retried.
+    """
+    reporter = reporter or report_diagnostic
     snapshot = {
         "schema": SNAPSHOT_SCHEMA,
         "apiweave_version": VERSION,
@@ -1043,7 +1164,7 @@ def save_response_snapshot(path, operation, metadata, data):
         output = format_bounded_json(snapshot)
         if output is None:
             raise ResponseError("Snapshot exceeds the 512 KiB limit.")
-        publish_new_file(path, output + "\n", mode=0o600)
+        publish_new_file(path, output + "\n", mode=0o600, reporter=reporter)
     except ResponseError as error:
         message = str(error)
     except FileExistsError:
@@ -1053,10 +1174,13 @@ def save_response_snapshot(path, operation, metadata, data):
     except (ValueError, RecursionError):
         message = "Could not serialize the snapshot."
     else:
-        report("[ OK ]", f"Saved response snapshot to {str(path)!a}", GREEN)
+        if not reporter("[ OK ]", f"Saved response snapshot to {str(path)!a}", GREEN):
+            # The snapshot exists, but its diagnostic could not be shown:
+            # surface the failed output with a controlled nonzero status.
+            return 1
         return 0
 
-    report(
+    reporter(
         "[ERROR]", f"Could not save response snapshot to {str(path)!a}: {message}", RED
     )
     return 1
@@ -1427,6 +1551,12 @@ def json_media_type(media_type):
     return media_type == "application/json" or media_type.endswith("+json")
 
 
+# Sentinel for display_url_body: no validated document was supplied, so a
+# JSON body cannot be rendered. Ingestion always supplies the document,
+# which may legitimately be None for an explicit JSON null.
+NOT_INGESTED = object()
+
+
 def display_url_body(
     body,
     media_type,
@@ -1435,15 +1565,17 @@ def display_url_body(
     depth=None,
     max_items=None,
     headers_only=False,
+    *,
+    document=NOT_INGESTED,
 ):
-    """Render the ingested body, optionally a selected JSON subtree.
+    """Render an ingested response body, optionally a selected JSON subtree.
 
-    Return the validated JSON value of the complete document, or None when
-    the body is not a JSON document. A JSON null therefore comes back as None
-    only for a nonempty JSON body; callers tell it apart by the body itself.
-    Selection happens only after the body passed ingestion and the existing
-    parsing safeguards, and never changes how the body was read. With
-    headers_only, JSON media types are still validated but nothing renders.
+    Pure presentation: the complete JSON document must already be validated
+    by response ingestion and is passed as document, which is None for an
+    explicit JSON null. A JSON Pointer selects only the subtree that renders
+    and never changes what was ingested. With headers_only, JSON media types
+    were still validated but nothing renders. Non-JSON bodies render raw,
+    bounded, only when the whole body was requested.
     """
     # Raw rendering below needs text; a missing Content-Type is not an error.
     media_type = media_type or ""
@@ -1451,42 +1583,23 @@ def display_url_body(
     if json_path is not None and (not body or not json_document):
         raise ResponseError("JSON navigation requires a JSON response.")
     if not body:
-        return None
+        return
     if json_document:
-        try:
-            data = decode_json(body)
-            check_depth(data)
-        except JsonBudgetError:
-            raise ResponseError(
-                "Response JSON exceeds the structural complexity budget."
-            ) from None
-        except (ValueError, RecursionError):
-            # A selected pointer must never widen into the whole raw body.
-            if (
-                json_path is None
-                and show_body
-                and len(body) <= URL_MAX_RAW_DISPLAY_BYTES
-            ):
-                print(
-                    json.dumps(
-                        body.decode("utf-8", errors="replace"), ensure_ascii=True
-                    )
-                )
-            raise ResponseError(
-                "Response contained invalid or unsupported JSON."
-            ) from None
+        if document is NOT_INGESTED:
+            raise ResponseError("The response JSON was not ingested.")
         if headers_only:
-            return data
+            return
+        selected = document
         if json_path is not None:
             try:
-                data = resolve_pointer(data, json_path)
+                selected = resolve_pointer(document, json_path)
             except SnapshotError:
                 raise ResponseError(
                     "JSON Pointer does not resolve in this document."
                 ) from None
         if show_body:
             try:
-                output = format_bounded_json(data)
+                output = format_bounded_json(selected)
             except RecursionError:
                 raise ResponseError(
                     "Response JSON is too deeply nested to render."
@@ -1496,7 +1609,7 @@ def display_url_body(
         else:
             output = bounded_join(
                 describe_structure(
-                    data,
+                    selected,
                     () if json_path is None else json_path,
                     2 if depth is None else depth,
                     max_items=DEFAULT_MAX_ITEMS if max_items is None else max_items,
@@ -1506,7 +1619,7 @@ def display_url_body(
                 notice=TRUNCATION_NOTICE,
             )
         print(output)
-        return data
+        return
     elif show_body:
         if len(body) > URL_MAX_RAW_DISPLAY_BYTES:
             raise ResponseError("Raw body display exceeds the 64 KiB limit.")
@@ -1514,7 +1627,42 @@ def display_url_body(
             print(json.dumps(body.decode("utf-8", errors="replace"), ensure_ascii=True))
         else:
             print(ascii(body))
-    return None
+    return
+
+
+def ingest_response_body(result):
+    """Decode and structurally validate a received response body once.
+
+    The single strict-JSON parse happens here, through the established
+    decoder and structural budgets. Ingestion ends with the complete
+    validated document retained on the result: an explicit JSON null keeps
+    has_json=True with data=None, and a nonempty body outside a JSON media
+    type stays absent JSON. Pointer selection, rendering, and stdout writes
+    are presentation and stay with the caller, so a failed consumer
+    operation can never erase an already validated document.
+    """
+    if result.failure is not None or result.metadata is None:
+        return result
+    if not result.body or not json_media_type(result.metadata.media_type):
+        return result
+    try:
+        document = decode_json(result.body)
+        check_depth(document)
+    except JsonBudgetError:
+        return replace(
+            result,
+            has_json=False,
+            failure_kind="validation",
+            failure="Response JSON exceeds the structural complexity budget.",
+        )
+    except (ValueError, RecursionError):
+        return replace(
+            result,
+            has_json=False,
+            failure_kind="validation",
+            failure="Response contained invalid or unsupported JSON.",
+        )
+    return replace(result, has_json=True, data=document)
 
 
 def snapshot_media_type(header_fields):
@@ -1537,7 +1685,9 @@ def snapshot_media_type(header_fields):
     return None
 
 
-def save_url_response_snapshot(path, metadata, header_fields, body, data):
+def save_url_response_snapshot(
+    path, metadata, header_fields, body, data, reporter=None
+):
     """Save a validated general-purpose GET response, or report why not.
 
     The body already passed transport, framing and JSON validation. Snapshot
@@ -1555,9 +1705,140 @@ def save_url_response_snapshot(path, metadata, header_fields, body, data):
     elif len(body) > MAX_SNAPSHOT_RESPONSE_BYTES:
         message = "Decoded response body exceeds the 64 KiB snapshot limit."
     else:
-        return save_response_snapshot(path, URL_SNAPSHOT_OPERATION, metadata, data)
-    report("[ERROR]", message, RED)
+        return save_response_snapshot(
+            path, URL_SNAPSHOT_OPERATION, metadata, data, reporter
+        )
+    (reporter or report_diagnostic)("[ERROR]", message, RED)
     return 1
+
+
+def http_status_note(status):
+    """One diagnostic for non-2xx final statuses, shared by the request modes."""
+    note = (
+        " Redirects are not followed." if 300 <= status < 400 and status != 304 else ""
+    )
+    return f"Request returned HTTP {status}.{note}"
+
+
+def execute_http_request(
+    target,
+    path,
+    *,
+    method,
+    headers,
+    body,
+    timeout,
+    ca_bundle,
+    max_response_bytes,
+    collect_headers=False,
+):
+    """Run one HTTP request and return its structured HttpRequestResult.
+
+    Shared execution core of direct URL requests, request profiles, and
+    workflow steps: one connection and one bounded body read, independent
+    of terminal streams. The response is decoded and validated exactly
+    once afterwards by ingest_response_body in the caller, and
+    display_url_body in the caller owns all presentation, selection, and
+    snapshots. Response bytes stay bounded by max_response_bytes, and
+    final header fields are retained only when collect_headers is set.
+    """
+    if target.scheme == "https":
+        try:
+            if ca_bundle is not None and not (
+                os.path.isfile(ca_bundle) or os.path.isdir(ca_bundle)
+            ):
+                raise ValueError
+            context = request_tls_context(ca_bundle)
+        except (OSError, ValueError):
+            return HttpRequestResult(
+                failure_kind="tls", failure="TLS CA bundle is missing or invalid."
+            )
+        connect = partial(HTTPSConnection, context=context)
+    else:
+        connect = HTTPConnection
+
+    start = time.perf_counter()
+    metadata = None
+    final_headers = None
+    response_body = None
+    try:
+        with closing(
+            connect(target.hostname, target.port, timeout=timeout)
+        ) as connection:
+            connection.response_class = partial(
+                RequestResponse, chunk_metadata_limit=URL_MAX_CHUNK_METADATA_BYTES
+            )
+            connection.request(method, path, body=body, headers=headers)
+            with connection.getresponse() as response:
+                status = response.status
+                # getheaders() returns (name, value) pairs with repeats kept,
+                # unlike a plain dict collapse. --headers-only only changes
+                # presentation: the body is still read and validated in full.
+                # A snapshot request also needs the real header fields.
+                if collect_headers:
+                    final_headers = response.getheaders()
+                try:
+                    if method == "HEAD" or status in (204, 205, 304):
+                        response_body = b""
+                    else:
+                        response_body = read_bounded_body(
+                            response, max_response_bytes, check_declared_size=True
+                        )
+                finally:
+                    # Metadata is kept even when reading the body fails,
+                    # because the response and its status were received.
+                    metadata = response_metadata(
+                        method,
+                        status,
+                        response.getheader("Content-Type", ""),
+                        (time.perf_counter() - start) * 1000,
+                        len(response_body) if response_body is not None else None,
+                    )
+    except ResponseError as error:
+        # A connection failure while reading the body is a transport
+        # failure, even though read_bounded_body reports the incomplete
+        # body; malformed or incomplete framing stays a validation failure.
+        cause = error.__cause__ or error.__context__
+        if isinstance(cause, ConnectionError):
+            failure_kind = "transport"
+            failure = "HTTP transport failed while connecting or reading the response."
+        else:
+            failure_kind, failure = "validation", str(error)
+    except TimeoutError:
+        failure_kind, failure = "timeout", "HTTP request timed out."
+    except ssl.SSLCertVerificationError:
+        failure_kind = "tls"
+        failure = "TLS certificate or hostname verification failed."
+    except ssl.SSLError:
+        failure_kind, failure = "tls", "TLS connection failed."
+    except ConnectionError:
+        # An actual peer disconnect or connection reset stays a transport
+        # failure, including http.client's RemoteDisconnected.
+        failure_kind = "transport"
+        failure = "HTTP transport failed while connecting or reading the response."
+    except HTTPException as error:
+        # Parser-rejected response syntax or framing (LineTooLong,
+        # BadStatusLine, UnknownProtocol, InvalidHeader) is a validation
+        # failure. An empty status line means the peer closed the
+        # connection before a response, which stays a transport failure.
+        # The safe diagnostic never echoes raw header content.
+        if isinstance(error, BadStatusLine) and not error.line:
+            failure_kind = "transport"
+            failure = "HTTP transport failed while connecting or reading the response."
+        else:
+            failure_kind, failure = "validation", "Response headers were unparsable."
+    except (OSError, ValueError):
+        failure_kind = "transport"
+        failure = "HTTP transport failed while connecting or reading the response."
+    else:
+        return HttpRequestResult(
+            metadata=metadata,
+            body=response_body,
+            headers=final_headers,
+        )
+    return HttpRequestResult(
+        metadata=metadata, failure_kind=failure_kind, failure=failure
+    )
 
 
 def run_url_request(
@@ -1578,116 +1859,116 @@ def run_url_request(
     headers_only=False,
     save_response=None,
 ):
+    diag = Diagnostics()
+    try:
+        print(render_banner(sys.stderr), end="\n\n", file=sys.stderr)
+    except OSError:
+        # The output stream failed before any network activity: abort
+        # cleanly and never write diagnostics back to the failed stream.
+        return 1
     if save_response is not None:
         # The destination is checked before any network activity.
         message = new_file_destination_error(save_response)
         if message is not None:
-            report(
+            diag.write(
                 "[ERROR]",
                 f"Could not save response snapshot to {str(save_response)!a}: {message}",
                 RED,
             )
             return 1
-        report(
+        if not diag.write(
             "[WARN]",
             "Snapshot mode: the complete response JSON, including values, "
             "will be saved and may contain sensitive information.",
             YELLOW,
-        )
-    if target.scheme == "https":
-        try:
-            if ca_bundle is not None and not (
-                os.path.isfile(ca_bundle) or os.path.isdir(ca_bundle)
-            ):
-                raise ValueError
-            context = request_tls_context(ca_bundle)
-        except (OSError, ValueError):
-            report("[ERROR]", "TLS CA bundle is missing or invalid.", RED)
+        ):
             return 1
-        connect = partial(HTTPSConnection, context=context)
-    else:
-        connect = HTTPConnection
-
-    report("[REQUEST]", f"{method} {target.scheme}://{target.netloc}", LAVENDER)
-    start = time.perf_counter()
+    if not diag.write(
+        "[REQUEST]", f"{method} {target.scheme}://{target.netloc}", LAVENDER
+    ):
+        # The request announcement failed: abort before sending anything.
+        return 1
+    result = execute_http_request(
+        target,
+        path,
+        method=method,
+        headers=headers,
+        body=body,
+        timeout=timeout,
+        ca_bundle=ca_bundle,
+        max_response_bytes=max_response_bytes,
+        # Header fields are retained only when a caller actually uses them.
+        collect_headers=bool(show_headers or headers_only or save_response is not None),
+    )
+    # Diagnostics stay presentation-only: a failed write after execution
+    # keeps the structured result but fails the CLI status at the end.
+    if result.metadata is not None:
+        diag.inspection(result.metadata)
+        if not result.successful:
+            # A non-2xx status is reported even when reading the body later
+            # failed, matching the established baseline ordering.
+            diag.write("[ERROR]", http_status_note(result.metadata.status), RED)
+    diagnostics_ok = diag.ok
+    if result.failure is not None:
+        diag.write("[ERROR]", result.failure, RED)
+        return 1
+    # Ingestion is separate from presentation: the result now carries the
+    # complete validated document (or a validation failure), independently
+    # of any JSON Pointer selection below.
+    result = ingest_response_body(result)
     try:
-        with closing(
-            connect(target.hostname, target.port, timeout=timeout)
-        ) as connection:
-            connection.response_class = partial(
-                RequestResponse, chunk_metadata_limit=URL_MAX_CHUNK_METADATA_BYTES
-            )
-            connection.request(method, path, body=body, headers=headers)
-            with connection.getresponse() as response:
-                status = response.status
-                successful = 200 <= status < 300
-                # getheaders() returns (name, value) pairs with repeats kept,
-                # unlike a plain dict collapse. --headers-only only changes
-                # presentation: the body is still read and validated in full.
-                # A snapshot request also needs the real header fields.
-                final_headers = (
-                    response.getheaders()
-                    if (show_headers or headers_only or save_response is not None)
-                    else None
-                )
-                response_body = None
-                try:
-                    if method == "HEAD" or status in (204, 205, 304):
-                        response_body = b""
-                    else:
-                        response_body = read_bounded_body(
-                            response, max_response_bytes, check_declared_size=True
-                        )
-                finally:
-                    metadata = response_metadata(
-                        method,
-                        status,
-                        response.getheader("Content-Type", ""),
-                        (time.perf_counter() - start) * 1000,
-                        len(response_body) if response_body is not None else None,
-                    )
-                    report_inspection(metadata)
-                    if not successful:
-                        note = (
-                            " Redirects are not followed."
-                            if 300 <= status < 400 and status != 304
-                            else ""
-                        )
-                        report("[ERROR]", f"Request returned HTTP {status}.{note}", RED)
         if show_headers or headers_only:
-            show_url_headers(final_headers, metadata)
-        # display_url_body keeps validating JSON media types even when
-        # headers_only suppresses every form of body output.
-        data = display_url_body(
-            response_body,
-            metadata.media_type,
+            show_url_headers(result.headers, result.metadata)
+        if result.failure is not None:
+            # Established bounded raw-body fallback: a failed JSON ingestion
+            # is shown raw only when the whole body was requested and no
+            # JSON Pointer was selected.
+            if (
+                show_body
+                and json_path is None
+                and result.body
+                and len(result.body) <= URL_MAX_RAW_DISPLAY_BYTES
+            ):
+                print(
+                    json.dumps(
+                        result.body.decode("utf-8", errors="replace"),
+                        ensure_ascii=True,
+                    )
+                )
+            diag.write("[ERROR]", result.failure, RED)
+            return 1
+        display_url_body(
+            result.body,
+            result.metadata.media_type,
             show_body,
             json_path=json_path,
             depth=depth,
             max_items=max_items,
             headers_only=headers_only,
+            document=result.data if result.has_json else NOT_INGESTED,
         )
-        if save_response is not None and successful:
-            # Ordinary output is already shown; a snapshot failure adds its
-            # diagnostic and a failing exit status without withdrawing it.
-            return save_url_response_snapshot(
-                save_response, metadata, final_headers, response_body, data
-            )
     except ResponseError as error:
-        message = str(error)
-    except TimeoutError:
-        message = "HTTP request timed out."
-    except ssl.SSLCertVerificationError:
-        message = "TLS certificate or hostname verification failed."
-    except ssl.SSLError:
-        message = "TLS connection failed."
-    except (OSError, HTTPException, ValueError):
-        message = "HTTP transport failed while connecting or reading the response."
-    else:
-        return 0 if successful else 1
-
-    report("[ERROR]", message, RED)
-    return 1
+        diag.write("[ERROR]", str(error), RED)
+        return 1
+    except OSError as error:
+        # Output-write failures are presentation failures; they are never
+        # classified as HTTP transport or response-validation outcomes, and
+        # a stderr failure is never reported as a stdout failure.
+        diag.write("[ERROR]", output_failure_message(error), RED)
+        return 1
+    if save_response is not None and result.successful:
+        # Ordinary output is already shown; a snapshot failure adds its
+        # diagnostic and a failing exit status without withdrawing it.
+        saved = save_url_response_snapshot(
+            save_response,
+            result.metadata,
+            result.headers,
+            result.body,
+            result.data,
+            reporter=diag.write,
+        )
+        return saved if saved else (0 if diagnostics_ok else 1)
+    return 0 if result.successful and diagnostics_ok else 1
 
 
 def validate_shared_request_options(parser, args, mode_option, extra_singles, method):
@@ -1823,7 +2104,6 @@ def run_url_mode(parser, args):
         parser.usage_error(str(error))
     if body is not None:
         headers.setdefault("content-type", "application/json")
-    print(render_banner(sys.stderr), end="\n\n", file=sys.stderr)
     return run_url_request(
         target,
         path,
@@ -1915,7 +2195,6 @@ def run_profile_mode(parser, args):
         parser.usage_error(str(error))
     if body is not None:
         headers.setdefault("content-type", "application/json")
-    print(render_banner(sys.stderr), end="\n\n", file=sys.stderr)
     return run_url_request(
         target,
         path,
@@ -1935,6 +2214,323 @@ def run_profile_mode(parser, args):
     )
 
 
+WORKFLOW_SCHEMA = "apiweave-workflow-v1"
+# The whole workflow document is bounded separately from each profile.
+WORKFLOW_MAX_BYTES = 128 * 1024
+WORKFLOW_MAX_STEPS = 8
+WORKFLOW_FIELDS = {"schema", "steps"}
+WORKFLOW_STEP_FIELDS = {"id", "profile"}
+# Terminal-safe step identifiers, printed verbatim in reports: ASCII letters,
+# digits, dots, hyphens, and underscores, starting with a letter or digit.
+WORKFLOW_STEP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+class WorkflowError(ValueError):
+    """The workflow document could not be read or validated."""
+
+
+@dataclass(frozen=True)
+class WorkflowStep:
+    """One validated workflow step, fully prepared for the request core.
+
+    Only the prepared request information the step executes is retained:
+    the request target and path, the validated headers, the method, and the
+    terminal-safe identifier used in reports. GET and HEAD steps never
+    carry a request body.
+    """
+
+    id: str
+    method: str
+    target: object
+    request_path: str
+    headers: dict
+
+
+def workflow_origin(target):
+    """Return the canonical origin: scheme, host, and effective port.
+
+    IPv6 literals compare by address value, so equivalent textual spellings
+    such as '2001:db8::1' and '2001:db8:0:0:0:0:0:1' share one origin. No
+    DNS resolution happens: differently spelled names stay different origins.
+    """
+    host = target.hostname
+    if ":" in host:
+        host = str(IPv6Address(host))
+    return (
+        target.scheme,
+        host,
+        target.port or (443 if target.scheme == "https" else 80),
+    )
+
+
+def prepare_workflow_step(step, index, directory):
+    """Prepare one already id-validated step for the request core.
+
+    Reuses the existing request-profile parser restricted to GET and HEAD,
+    and the shared URL and header validators, so every protection of the
+    established request modes applies unchanged.
+    """
+    identifier = step["id"]
+    reference = step["profile"]
+    if not isinstance(reference, str) or not reference or "\0" in reference:
+        raise WorkflowError(f"Workflow step #{index} requires a profile file path.")
+    # Explicit relative paths resolve against the workflow file's directory,
+    # never against the current working directory.
+    profile_path = directory / reference
+    try:
+        profile = parse_request_profile(
+            profile_path,
+            url_methods=("GET", "HEAD"),
+            json_body_methods=(),
+        )
+    except ProfileError as error:
+        raise WorkflowError(f"Workflow step '{identifier}': {error}") from None
+    try:
+        target, request_path = url_request_target(
+            profile.url,
+            [f"{name}={value}" for name, value in profile.params],
+            url_option=f"Workflow step '{identifier}' url",
+            param_option=f"Workflow step '{identifier}' parameter",
+        )
+        headers = url_request_headers(
+            target.scheme,
+            [f"{name}:{value}" for name, value in profile.headers],
+            (),
+            literal_option=f"Workflow step '{identifier}' header",
+        )
+    except ValueError as error:
+        raise WorkflowError(f"Workflow step '{identifier}': {error}") from None
+    return WorkflowStep(
+        id=identifier,
+        method=profile.method,
+        target=target,
+        request_path=request_path,
+        headers=headers,
+    )
+
+
+def parse_workflow(path):
+    """Read and validate one workflow document with all of its profiles.
+
+    Reuses the bounded regular-file reader, the strict JSON decoder and
+    nesting safeguards of the offline modes, and the existing request-profile
+    parsing. Returns the prepared steps; the caller executes them in declared
+    order without rereading anything.
+    """
+    try:
+        data = read_local_bytes(path, WORKFLOW_MAX_BYTES, WorkflowError)
+    except WorkflowError:
+        raise
+    except (OSError, ValueError):
+        # A NUL byte in the path makes os.open raise ValueError; report it
+        # through the same usage-error path as an unreadable file.
+        raise WorkflowError("Could not read the workflow file.") from None
+    if len(data) > WORKFLOW_MAX_BYTES:
+        raise WorkflowError("Workflow exceeds the 128 KiB size limit.")
+    try:
+        document = decode_json(data)
+    except SnapshotError as error:
+        raise WorkflowError(f"Workflow JSON: {error}") from None
+    except RecursionError:
+        raise WorkflowError("Workflow JSON is nested too deeply.") from None
+    except ValueError:
+        raise WorkflowError("Workflow must contain valid UTF-8 JSON.") from None
+    try:
+        check_depth(document, subject="Workflow document")
+    except (SnapshotError, RecursionError):
+        raise WorkflowError("Workflow JSON is nested too deeply.") from None
+
+    if not isinstance(document, dict):
+        raise WorkflowError("Workflow must contain a JSON object.")
+    if set(document) != WORKFLOW_FIELDS:
+        raise WorkflowError(
+            "Workflow must contain exactly the fields schema and steps."
+        )
+    if document["schema"] != WORKFLOW_SCHEMA:
+        raise WorkflowError("Expected an apiweave-workflow-v1 workflow schema.")
+    steps = document["steps"]
+    if not isinstance(steps, list) or not 1 <= len(steps) <= WORKFLOW_MAX_STEPS:
+        raise WorkflowError(
+            f"Workflow requires between 1 and {WORKFLOW_MAX_STEPS} steps."
+        )
+
+    # Every identifier is syntax-checked and uniqueness-checked, by step
+    # number only, before any profile is read, so an invalid or duplicated
+    # value can never reach a diagnostic as unvalidated terminal text.
+    seen = set()
+    for index, step in enumerate(steps, start=1):
+        if not isinstance(step, dict):
+            raise WorkflowError(f"Workflow step #{index} must be a JSON object.")
+        if set(step) != WORKFLOW_STEP_FIELDS:
+            raise WorkflowError(
+                f"Workflow step #{index} must contain exactly the fields id and profile."
+            )
+        identifier = step["id"]
+        if not isinstance(identifier, str) or not WORKFLOW_STEP_ID.fullmatch(
+            identifier
+        ):
+            raise WorkflowError(
+                f"Workflow step #{index} id must be 1-64 ASCII letters, digits, "
+                "dots, hyphens, or underscores, starting with a letter or digit."
+            )
+        if identifier in seen:
+            raise WorkflowError(
+                f"Workflow step #{index} repeats a step id used by an earlier step."
+            )
+        seen.add(identifier)
+
+    directory = Path(path).parent
+    prepared = [
+        prepare_workflow_step(step, index, directory)
+        for index, step in enumerate(steps, start=1)
+    ]
+    if len({workflow_origin(step.target) for step in prepared}) > 1:
+        raise WorkflowError(
+            "Workflow steps must share one origin: scheme, host, and port."
+        )
+    return prepared
+
+
+def run_workflow_step(step, *, diag, timeout, max_response_bytes):
+    """Execute one prepared step; return its outcome message and reporter.
+
+    The message is None exactly when the step succeeded. reason_reported is
+    True when the failure diagnostic was actually printed, and diag carries
+    the invocation-scoped diagnostic state: once stderr fails, later
+    diagnostics are skipped while the structured outcomes stay intact. A
+    step succeeds on a 2xx status with complete bounded ingestion and
+    applicable response validation: valid HTML, plain text, empty
+    responses, and JSON null are successful outcomes, while malformed
+    declared JSON, oversized bodies, transport failures, and non-2xx
+    statuses fail. Outcome decisions use the structured HttpRequestResult
+    only; no output is parsed.
+    """
+    if not diag.write(
+        "[REQUEST]",
+        f"{step.method} {step.target.scheme}://{step.target.netloc}",
+        LAVENDER,
+    ):
+        # The announcement write failed before any network activity: abort
+        # the step cleanly and never write back to the failed stream. The
+        # runner already skips later steps entirely once the stream failed.
+        return "Could not write the step request announcement.", False, False
+    result = execute_http_request(
+        step.target,
+        step.request_path,
+        method=step.method,
+        headers=step.headers,
+        body=None,
+        timeout=timeout,
+        ca_bundle=None,
+        max_response_bytes=max_response_bytes,
+    )
+    if result.metadata is not None:
+        diag.inspection(result.metadata)
+    if result.failure is not None:
+        return result.failure, False, diag.ok
+    if not result.successful:
+        note = http_status_note(result.metadata.status)
+        reason_reported = diag.write("[ERROR]", note, RED)
+        return note, reason_reported, diag.ok
+    if step.method == "HEAD":
+        # A HEAD response has no body to ingest or display; the 2xx status
+        # alone completes the step.
+        return None, False, diag.ok
+    result = ingest_response_body(result)
+    if result.failure is not None:
+        return result.failure, False, diag.ok
+    try:
+        # Structural JSON output appears when validated JSON is available;
+        # other successful responses need no body rendering.
+        display_url_body(
+            result.body,
+            result.metadata.media_type,
+            False,
+            document=result.data if result.has_json else NOT_INGESTED,
+        )
+    except ResponseError as error:
+        return str(error), False, diag.ok
+    except OSError as error:
+        # A failed stdout write is a presentation failure; it is never
+        # classified as an HTTP transport or validation outcome.
+        return output_failure_message(error), False, diag.ok
+    return None, False, diag.ok
+
+
+def run_workflow_mode(parser, args):
+    """Execute a validated workflow: exactly one request per step, in order.
+
+    Every step is validated and prepared before the first request, the
+    banner is rendered once, and the run stops at the first failure while
+    the summary reports completed, failed, and unexecuted steps.
+    """
+    if len(args["workflow"]) != 1:
+        parser.usage_error("--workflow may be specified only once")
+    if args.keys() - {"workflow", "timeout", "max_response_size"}:
+        parser.usage_error("--workflow accepts only --timeout and --max-response-size")
+    if len(args.get("timeout", ())) > 1 or len(args.get("max_response_size", ())) > 1:
+        parser.usage_error("Specify --timeout and --max-response-size only once")
+    timeout = args.get("timeout", (REQUEST_TIMEOUT,))[0]
+    if not 0.1 <= timeout <= 60:
+        parser.usage_error("--timeout must be between 0.1 and 60 seconds")
+    max_response_mib = args.get("max_response_size", (DEFAULT_MAX_RESPONSE_MIB,))[0]
+    if not 1 <= max_response_mib <= MAX_RESPONSE_MIB:
+        parser.usage_error(
+            f"--max-response-size must be between 1 and {MAX_RESPONSE_MIB} MiB"
+        )
+    try:
+        steps = parse_workflow(args["workflow"][0])
+    except WorkflowError as error:
+        parser.usage_error(str(error))
+
+    try:
+        print(render_banner(sys.stderr), end="\n\n", file=sys.stderr)
+    except OSError:
+        # The output stream failed before any network activity: abort
+        # cleanly and never write diagnostics back to the failed stream.
+        return 1
+    total = len(steps)
+    completed = failed = 0
+    diag = Diagnostics()
+    for index, step in enumerate(steps, start=1):
+        if not diag.ok:
+            # The diagnostic stream failed: stop before sending further
+            # requests. Completed steps stay completed and the remaining
+            # steps are counted as unexecuted, not as failed HTTP requests.
+            break
+        message, reason_reported, _step_diagnostics = run_workflow_step(
+            step,
+            diag=diag,
+            timeout=timeout,
+            max_response_bytes=max_response_mib * MIB,
+        )
+        if message is None:
+            completed += 1
+            diag.write("[ OK ]", f"Step {index}/{total} '{step.id}' completed", GREEN)
+            continue
+        failed += 1
+        # Skip the reason only when the request core has already printed it.
+        detail = "" if reason_reported else f": {message}"
+        diag.write(
+            "[ERROR]",
+            f"Step {index}/{total} '{step.id}' failed{detail}",
+            RED,
+        )
+        break
+    unexecuted = total - completed - failed
+    heading = colour_text("WORKFLOW SUMMARY", LAVENDER, sys.stdout)
+    try:
+        print(
+            f"{heading} | {total} steps | {completed} completed | {failed} failed | "
+            f"{unexecuted} unexecuted"
+        )
+    except OSError as error:
+        # A failed summary write still exits in a controlled way.
+        diag.write("[ERROR]", output_failure_message(error), RED)
+        return 1
+    return 0 if failed == 0 and diag.ok else 1
+
+
 def main(argv=None):
     metadata_types = ", ".join(METADATA_PARSERS)
     parser = BannerParser(
@@ -1948,6 +2544,7 @@ def main(argv=None):
             "  apiweave --openapi examples/openapi.json --openapi-method GET\n"
             "  apiweave --url http://127.0.0.1:8080/items --param page=1\n"
             "  apiweave --profile examples/request-pikachu.json\n"
+            "  apiweave --workflow examples/workflow-pokemon.json\n"
             "  apiweave --limit 2  # Network-active PokéAPI workflow\n"
             "From the checkout, use python apiweave.py in place of apiweave."
         ),
@@ -2026,6 +2623,21 @@ def main(argv=None):
         help="Execute exactly one request from a local JSON request profile "
         "(schema apiweave-request-v1); inspect and trust a profile before "
         "running it, because execution initiates network activity",
+    )
+    modes.add_argument(
+        "--workflow",
+        type=file_path,
+        action="append",
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Run one to eight ordered GET or HEAD steps from a local JSON "
+        "workflow (schema apiweave-workflow-v1); every step is validated and "
+        "prepared before the first request, all steps must share one "
+        "normalized origin, and each step references an apiweave-request-v1 "
+        "profile file; only executed steps send network requests, execution "
+        "stops at the first failure, and successful responses need not "
+        "contain JSON, so inspect and trust the workflow and every profile "
+        "it references; accepts --timeout and --max-response-size",
     )
     modes.add_argument(
         "--read-json",
@@ -2234,12 +2846,16 @@ def main(argv=None):
     )
     url_group = parser.add_argument_group(
         "General-purpose request options",
-        "Requires --url or --profile; --method, --header, and --json-file apply "
-        "only to --url. With --url, also accepts the shared --param and --json "
-        "options. --save-response saves a snapshot of a --url or headerless "
-        "--profile GET whose response is 2xx except 206 with exactly one valid "
-        "JSON Content-Type field and a nonempty JSON body of at most 64 KiB; "
-        "--show-body, --show-headers, --depth, and --max-items remain usable.",
+        "Requires --url, --profile, or --workflow. With --workflow, only "
+        "--timeout and --max-response-size are shared; every other option in "
+        "this group remains unsupported there. --method, --header, and "
+        "--json-file apply only to --url. With --url, also accepts the shared "
+        "--param and --json options. --save-response saves a snapshot of a "
+        "--url or headerless --profile GET whose response is 2xx except 206 "
+        "with exactly one valid JSON Content-Type field and a nonempty JSON "
+        "body of at most 64 KiB; --show-body, --show-headers, --depth, and "
+        "--max-items remain usable. --timeout and --max-response-size also "
+        "apply per step to --workflow.",
     )
     url_group.add_argument(
         "--method",
@@ -2275,7 +2891,7 @@ def main(argv=None):
         type=float,
         metavar="SECONDS",
         default=argparse.SUPPRESS,
-        help="Socket-operation timeout, 0.1-60 seconds (default: 10; not a total deadline)",
+        help="Socket-operation timeout, 0.1-60 seconds (default: 10; not a total deadline; once, with --url, --profile, or --workflow)",
     )
     url_group.add_argument(
         "--ca-bundle",
@@ -2290,7 +2906,7 @@ def main(argv=None):
         type=int,
         metavar="N",
         default=argparse.SUPPRESS,
-        help=f"Response body limit in MiB, 1-{MAX_RESPONSE_MIB} (default: {DEFAULT_MAX_RESPONSE_MIB}; once, with --url or --profile)",
+        help=f"Response body limit in MiB, 1-{MAX_RESPONSE_MIB} (default: {DEFAULT_MAX_RESPONSE_MIB}; once, with --url, --profile, or --workflow)",
     )
     # Keep the established --max-response-size prefixes that --max-items
     # would otherwise make ambiguous.
@@ -2374,6 +2990,8 @@ def main(argv=None):
         return run_url_mode(parser, args)
     if "profile" in args:
         return run_profile_mode(parser, args)
+    if "workflow" in args:
+        return run_workflow_mode(parser, args)
     if URL_ONLY_OPTIONS & args.keys():
         parser.usage_error("General-purpose request options require --url or --profile")
     metadata = args.get("metadata")
@@ -2614,5 +3232,22 @@ def main(argv=None):
     )
 
 
+def run_console():
+    """Executable entry boundary shared by script and console-script runs.
+
+    Programmatic main() callers keep their own streams; only this
+    process-owned boundary contains a broken-pipe exit flush. A flush that
+    reports a broken pipe confirms truncated output, so the controlled
+    status becomes nonzero exactly like an in-run output failure.
+    """
+    status = main()
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        redirect_broken_stdout_to_devnull()
+        status = status or 1
+    return status
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_console())

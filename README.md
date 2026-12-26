@@ -6,7 +6,7 @@ APIWeave is a Python terminal toolkit for multi-step API demonstrations,
 individual requests to authorized HTTP and HTTPS endpoints, response inspection,
 and offline analysis of JSON, OpenAPI, HTML and website metadata.
 
-**Latest release:** [v1.13.0 — Reusable Request Profiles](https://github.com/Jontelicious/apiweave/releases/tag/v1.13.0)
+**Latest release:** [v1.14.0 — Bounded Sequential Workflows](https://github.com/Jontelicious/apiweave/releases/tag/v1.14.0)
 
 ![APIWeave terminal banner](docs/banner.png)
 
@@ -91,6 +91,7 @@ The first command follows the first species in the requested page.
 - [Usage and command reference](#usage)
 - [General-purpose HTTP requests](#general-purpose-http-requests)
 - [Request profiles](#request-profiles)
+- [Sequential workflows](#sequential-workflows)
 - [Manual demo requests and snapshots](#manual-demo-requests)
 - [Offline JSON inspection and navigation](#offline-json-inspection-and-navigation)
 - [Offline JSON comparison](#offline-json-comparison)
@@ -113,6 +114,9 @@ The first command follows the first species in the requested page.
 - Reusable JSON request profiles with `--profile`: execute exactly one
   validated `apiweave-request-v1` request definition through the same
   general-purpose request path, its protections, and its output controls.
+- Bounded sequential workflows with `--workflow`: run one to eight validated
+  `apiweave-request-v1` profiles in declared order against one shared origin,
+  with fail-fast execution and a final step summary.
 - Response output control with `--url` and `--profile`: `--headers-only` for
   header-only display, and `--json-path`, `--depth` and `--max-items` for JSON
   display control, shared with offline JSON inspection.
@@ -171,12 +175,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.13.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.14.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.13.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.14.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -308,12 +312,12 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.13.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.14.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
 The no-argument PokéAPI workflow can send network requests. Explicit modes
-(`--url`, `--profile`, `--request`, `--openapi`, `--html`,
+(`--url`, `--profile`, `--workflow`, `--request`, `--openapi`, `--html`,
 `--metadata`, `--read-json`, `--read-response`, `--compare-responses`, and
 `--compare-json`) are mutually
 exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
@@ -415,7 +419,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.13.0                                   | o
+  o | APIWeave v1.14.0                                   | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -776,6 +780,125 @@ Structural output works the same way as with `--url`:
 `--json-path /moves --max-items 5` selects and bounds the display of a JSON
 Pointer subtree, `--headers-only` shows metadata and final-response headers
 only, and `--show-body` renders the escaped body.
+
+## Sequential workflows
+
+`--workflow FILE` runs a local JSON workflow document that describes a short,
+ordered sequence of HTTP requests. Each step references an existing
+`apiweave-request-v1` request profile by path, so a workflow reuses profile
+validation, request construction, and every protection of the single-request
+modes without introducing a second request format. The repository contains a
+non-sensitive two-step PokéAPI example:
+
+```bash
+python apiweave.py --workflow examples/workflow-pokemon.json
+```
+
+Only executed steps send network requests, and execution stops at the first
+failure. Treat a workflow file like an executable script: read and trust it,
+and every profile it references, before executing it. Only use authorized
+destinations.
+
+### Workflow schema
+
+A workflow is strict UTF-8 JSON with exactly two top-level fields, `schema`
+and `steps`:
+
+```json
+{
+  "schema": "apiweave-workflow-v1",
+  "steps": [
+    {
+      "id": "pikachu",
+      "profile": "request-pikachu.json"
+    },
+    {
+      "id": "bulbasaur",
+      "profile": "request-bulbasaur.json"
+    }
+  ]
+}
+```
+
+Each entry in `steps` contains exactly two fields:
+
+- `id` (required string): a terminal-safe step identifier of 1–64 ASCII
+  letters, digits, dots, hyphens, or underscores, starting with a letter or
+  digit. Identifiers must be unique; they appear verbatim in reports, so no
+  path separators, whitespace, or control characters are accepted.
+- `profile` (required string): the path of an `apiweave-request-v1` profile
+  file. A relative path resolves against the workflow file's own directory,
+  never against the current working directory; an absolute path is used as
+  given.
+
+Unknown fields, wrong types, unknown schema identifiers, and malformed
+documents are rejected. The workflow file is limited to 128 KiB, must be a
+regular local file, and must contain between 1 and 8 steps.
+
+### Validation, execution order, and fail-fast behaviour
+
+Before the first request is sent, the workflow document and every referenced
+profile are read and validated, and every request is fully prepared: profile
+URLs pass the established `--url` validation, profile headers pass the
+established `--header` validation, and all steps must target the same
+canonical origin (scheme, hostname, and effective port; equivalent IPv6
+literal spellings compare as one address, and no DNS resolution is
+performed). Invalid, duplicated, or oversized step identifiers are reported
+by step number only and never echoed as terminal text. Any configuration
+failure exits `2` without network activity, including an invalid later step.
+
+Validated steps then execute in their declared order, exactly one request per
+step, without rereading any file. Each step prints the established request
+and inspection metadata plus a bounded structural JSON report when validated
+JSON is available; the banner is rendered once for the whole workflow.
+Execution stops at the first failure, and the final `WORKFLOW SUMMARY` line
+reports completed, failed, and unexecuted steps. A workflow with at least one
+failed or unexecuted step exits nonzero; only a fully completed workflow
+exits `0`. Step outcomes come from the structured execution result, never
+from parsing terminal output. A failed stdout write is reported as a
+presentation failure and still ends the run with a nonzero exit status. Once
+a diagnostic write to stderr fails, no later request is sent: the completed
+step keeps its outcome and the remaining steps are reported as unexecuted.
+
+### Supported options and methods
+
+Workflow steps support `GET` and `HEAD` profiles only. `--workflow` accepts
+only `--timeout` (0.1–60 seconds) and `--max-response-size` (1–16 MiB),
+which apply to every step under their existing bounds; the socket-operation
+timeout is per operation, not a total workflow deadline. Custom workflow CA
+bundles, display selection options, snapshot saving, and forwarding of
+headers or credentials between steps are not supported. `--workflow` is one
+of the mutually exclusive modes and cannot be combined with other modes or
+request options; conflicts exit `2` before any network activity.
+
+A step succeeds when its HTTP status is 2xx, its bounded response ingestion
+completes, and any applicable response validation succeeds. Valid HTML,
+plain text, empty HTTP 200 responses, HTTP 204 responses, and an explicit
+JSON null are all successful outcomes; a zero-byte response labelled as JSON
+carries no JSON data, consistent with individual request behaviour. A step
+fails on a non-2xx status, a transport, timeout, or TLS failure, a body over
+the response-size limit, or a nonempty declared-JSON body that fails the
+established strict decoding and structural budgets. Structural JSON output
+appears when validated JSON is available; other successful responses report
+only their request and inspection metadata. Fail-fast behaviour is
+unchanged: the first failing step ends the run.
+
+### Security boundaries and limitations
+
+Workflows add sequencing only; every protection of the single-request modes
+applies unchanged, including URL and authority validation, reserved-header
+and credential-name rejection, TLS verification, redirect rejection, HTTP
+framing and content-encoding checks, response-size and chunk-metadata
+limits, JSON decoding budgets, and terminal-safe rendering. Deliberately
+unsupported: variable substitution, JSON Pointer extraction into later
+requests, response-driven decisions, environment-variable expansion,
+credential forwarding or persistence, retries, branching, parallel steps,
+nested workflows, globbing, remote profile loading, and snapshot
+persistence. Nothing observed in one step's response changes any later
+step, and response bodies or parsed documents are not retained across the
+workflow. Structured execution-result representations carry metadata and
+failure classifications only; raw response bodies, raw response headers, and
+parsed JSON documents are excluded from them.
 
 ## Manual demo requests
 
@@ -1507,7 +1630,8 @@ APIWeave is a single-command terminal application with six flat modules.
 `apiweave.VERSION` supplies the distribution and application version:
 
 - `apiweave.py` — CLI entry point: argument validation, the PokéAPI workflow,
-  general-purpose and demo requests, snapshot export, and terminal rendering.
+  bounded sequential `apiweave-workflow-v1` workflows, general-purpose and
+  demo requests, snapshot export, and terminal rendering.
 - `openapi_reader.py` — offline OpenAPI 3.x reader with bounded parsing,
   filtering, and terminal-safe report rendering.
 - `response_snapshot.py` — strict local JSON and snapshot validation, JSON
@@ -1570,6 +1694,52 @@ across stages, and structured functions with `try`/`except` error handling
 APIWeave does not retrieve the original school API flag.
 
 ## Changelog
+
+### v1.14.0
+
+- AW1310: add `--workflow FILE`, a bounded sequential workflow mode
+  (`apiweave-workflow-v1`). One invocation runs one to eight ordered `GET` or
+  `HEAD` steps; each step references an existing `apiweave-request-v1` profile
+  file, so workflows reuse profile validation, request construction, and every
+  protection of the single-request modes without a second request format.
+  Terminal-safe step identifiers appear verbatim in reports.
+- Complete workflow prevalidation happens before the first request: the
+  workflow document and every referenced profile are read and validated, and
+  every request is fully prepared. Configuration failures exit `2` with no
+  network activity, including an invalid later step.
+- All steps must target one normalized origin (scheme, hostname, and effective
+  port); equivalent IPv6 literal spellings compare as one address, and no DNS
+  resolution is performed during validation.
+- General HTTP success semantics: a step succeeds on a `2xx` status with
+  complete bounded ingestion and applicable response validation. Valid HTML,
+  plain text, empty responses, and an explicit JSON `null` are successful
+  outcomes; successful responses need not contain JSON.
+- Fail-fast execution: steps execute in declared order with exactly one
+  request per executed step, and execution stops at the first failure. The
+  final `WORKFLOW SUMMARY` line reports completed, failed, and unexecuted
+  steps; step outcomes come from structured execution results, never parsed
+  terminal output.
+- Diagnostic and presentation isolation: HTTP execution is independent of
+  terminal streams. Request, inspection, and status diagnostics are
+  presentation-only, a failed diagnostic write never changes a structured
+  HTTP outcome or its classification, failed announcements abort before any
+  network activity, and failed diagnostics end the run with a controlled
+  nonzero status. Output-write failures are presentation failures and never
+  misclassified as transport or validation outcomes.
+- Structured HTTP execution results: direct URL requests, profiles, and
+  workflow steps share one execution core that returns a structured outcome
+  with retained response metadata, bounded body bytes, and an explicit
+  failure classification (`tls`, `timeout`, `transport`, `validation`).
+  A known HTTP status survives later transport, timeout, or ingestion
+  failures.
+- Explicit JSON null handling: an explicit JSON `null` is complete validated
+  data with a distinct representation, separate from a response without JSON
+  data; the complete validated document is retained independently of display
+  selection.
+- Snapshot and HTTP security contracts are unchanged: snapshot eligibility,
+  `0o600` permissions, and no-overwrite publication; header redaction;
+  bounded reads and response limits; TLS verification with optional CA
+  bundles; same-origin workflow restrictions.
 
 ### v1.13.0
 
@@ -1695,6 +1865,15 @@ APIWeave does not retrieve the original school API flag.
 
 ## Python compatibility
 
+- AgentVM: v1.14.0 release-candidate verification on CPython 3.14.11 and
+  CPython 3.12.15: 269 passing regression tests on each interpreter; Ruff
+  lint, Ruff formatting, and `git diff --check` passed, and the AW1310 R4
+  loopback verification (local servers only) passed 6/6 on both
+  interpreters. The v1.14.0 wheel and source distribution were built from
+  the release candidate and verified in fresh isolated installations:
+  version, help, `pip check`, loopback workflow and snapshot execution, and
+  transmitted request bytes matched the source. Python 3.11.5 remains the
+  declared minimum; it was not runtime-verified for this release.
 - AgentVM: v1.13.0 release-candidate verification on CPython 3.14.11: 220
   passing regression tests; Ruff lint, Ruff formatting, and `git diff
   --check` passed. The v1.13.0 wheel and source distribution were built from

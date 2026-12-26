@@ -5,15 +5,18 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
+import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from http.client import IncompleteRead, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from io import BytesIO, StringIO, TextIOWrapper
+from io import BytesIO, StringIO, TextIOWrapper, UnsupportedOperation
 from pathlib import Path
 from stat import S_IMODE
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qsl, urlsplit
 
 import apiweave
@@ -58,6 +61,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
         elif target.path == "/short":
             payload = b"{"
             headers["Content-Length"] = "2"
+        elif target.path == "/short-404":
+            status, content_type, payload = 404, "application/problem+json", b"{"
+            headers["Content-Length"] = "4"
         elif target.path == "/broken-json":
             payload = b"{"
         elif target.path == "/json-controls":
@@ -127,6 +133,36 @@ def loopback_server(*, tls_context=None, ipv6=False):
         thread.join()
 
 
+@contextmanager
+def silent_listener():
+    """Loopback connections a peer accepts and closes without response bytes.
+
+    Deterministic R3-03 fixture: no response bytes are ever sent, so the
+    client observes a clean peer close before any status line.
+    """
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def accept_and_close():
+        try:
+            while True:
+                connection, _ = listener.accept()
+                connection.close()
+        except OSError:
+            # The listener socket closed at context exit: stop serving.
+            return
+
+    thread = Thread(target=accept_and_close, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        listener.close()
+        thread.join(timeout=5)
+
+
 def run_cli(*args):
     stdout, stderr = StringIO(), StringIO()
     with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -135,6 +171,40 @@ def run_cli(*args):
         except SystemExit as error:
             status = error.code
     return status, stdout.getvalue(), stderr.getvalue()
+
+
+class BrokenStream:
+    """A terminal stream whose every write fails immediately."""
+
+    def isatty(self):
+        return False
+
+    def write(self, _data):
+        raise OSError(errno.EPIPE, "Broken pipe")
+
+    def flush(self):
+        raise OSError(errno.EPIPE, "Broken pipe")
+
+
+class LimitedStream:
+    """A stream whose writes start failing after a fixed number of writes."""
+
+    def __init__(self, fail_after):
+        self.writes = 0
+        self.fail_after = fail_after
+
+    def isatty(self):
+        return False
+
+    def write(self, data):
+        self.writes += 1
+        if self.writes > self.fail_after:
+            raise OSError(errno.EPIPE, "Broken pipe")
+        return len(data)
+
+
+def open_fd_count():
+    return len(os.listdir("/proc/self/fd"))
 
 
 class URLRequestTests(unittest.TestCase):
@@ -2633,6 +2703,650 @@ class ProfileRequestTests(unittest.TestCase):
                     self.assertIn(
                         "--ca-bundle requires an HTTPS URL and a valid path", stderr
                     )
+
+
+class HttpRequestResultTests(unittest.TestCase):
+    """Structured-result distinctions shared by the request modes."""
+
+    def result_for(self, url, path="/"):
+        target, request_path = apiweave.url_request_target(url + path, ())
+        with redirect_stderr(StringIO()):
+            return apiweave.execute_http_request(
+                target,
+                request_path,
+                method="GET",
+                headers={
+                    "accept": "application/json",
+                    "accept-encoding": "identity",
+                    "user-agent": f"APIWeave/{apiweave.VERSION}",
+                },
+                body=None,
+                timeout=5,
+                ca_bundle=None,
+                max_response_bytes=apiweave.DEFAULT_MAX_RESPONSE_MIB * apiweave.MIB,
+            )
+
+    def ingested(self, url, path="/"):
+        result = self.result_for(url, path)
+        return apiweave.ingest_response_body(result)
+
+    def test_json_null_and_absence_and_selection_stay_distinct(self):
+        with loopback_server() as (server, url):
+            server.raw_responses["/null"] = (
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 4\r\n\r\nnull"
+            )
+            result = self.ingested(url, "/null")
+            self.assertIsNone(result.failure)
+            self.assertTrue(result.successful)
+            # An explicit JSON null is complete validated data with the
+            # value None, not the absence of JSON data.
+            self.assertTrue(result.has_json)
+            self.assertIsNone(result.data)
+
+            result = self.ingested(url, "/empty")
+            self.assertTrue(result.successful)
+            self.assertIsNone(result.failure)
+            self.assertEqual(result.body, b"")
+            # An empty JSON-type body carries no JSON data at all.
+            self.assertFalse(result.has_json)
+            self.assertIsNone(result.data)
+
+            # Display selection renders a subtree, while the ingested result
+            # keeps the complete validated document.
+            pointer = apiweave.parse_pointer("/value")
+            result = self.ingested(url)
+            with redirect_stdout(StringIO()) as output:
+                apiweave.display_url_body(
+                    result.body,
+                    result.metadata.media_type,
+                    False,
+                    json_path=pointer,
+                    document=result.data,
+                )
+            self.assertEqual(result.data, {"value": "fixture-body-value"})
+            self.assertNotEqual(result.data, "fixture-body-value")
+            # The selected subtree renders structurally; the value stays off
+            # stdout.
+            self.assertIn('Selected path: "/value"', output.getvalue())
+            self.assertIn("Root: string", output.getvalue())
+            self.assertNotIn("fixture-body-value", output.getvalue())
+
+    def test_presentation_failure_keeps_the_validated_document(self):
+        with loopback_server() as (_server, url):
+            pointer = apiweave.parse_pointer("/missing")
+            result = self.ingested(url)
+            self.assertTrue(result.has_json)
+            self.assertIsNone(result.failure)
+            with (
+                redirect_stdout(StringIO()),
+                self.assertRaises(apiweave.ResponseError),
+            ):
+                apiweave.display_url_body(
+                    result.body,
+                    result.metadata.media_type,
+                    False,
+                    json_path=pointer,
+                    document=result.data,
+                )
+            # A failed consumer operation did not erase or invalidate the
+            # already validated JSON document.
+            self.assertEqual(result.data, {"value": "fixture-body-value"})
+            self.assertTrue(result.has_json)
+            self.assertIsNone(result.failure)
+
+    def test_result_representation_excludes_response_payloads(self):
+        with loopback_server() as (_server, url):
+            result = self.ingested(url)
+            representation = repr(result)
+            self.assertIn("has_json=True", representation)
+            self.assertIn("status=200", representation)
+            self.assertNotIn("fixture-body-value", representation)
+            self.assertNotIn("b'{", representation)
+
+    def test_successful_and_unsuccessful_status_with_and_without_json(self):
+        with loopback_server() as (_server, url):
+            # Successful HTTP with malformed declared JSON: status and
+            # metadata exist, but ingestion failed.
+            result = self.ingested(url, "/broken-json")
+            self.assertTrue(result.successful)
+            self.assertIsNotNone(result.metadata)
+            self.assertEqual(result.metadata.status, 200)
+            self.assertEqual(result.failure_kind, "validation")
+            self.assertIn("invalid or unsupported JSON", result.failure)
+            self.assertFalse(result.has_json)
+
+            # Unsuccessful HTTP with a valid JSON body: the response, its
+            # status, and the bounded body are available while the status
+            # stays unsuccessful.
+            result = self.result_for(url, "/missing")
+            self.assertFalse(result.successful)
+            self.assertIsNotNone(result.metadata)
+            self.assertEqual(result.metadata.status, 404)
+            self.assertIsNone(result.failure)
+            self.assertIn(b"fixture-body-value", result.body)
+
+    def test_metadata_survives_read_failures_after_successful_headers(self):
+        """R1-03: a known HTTP 200 stays known when reading the body fails."""
+        target, path = apiweave.url_request_target("http://127.0.0.1:1/", ())
+
+        def failing_response(read_error):
+            response = MagicMock()
+            response.__enter__.return_value = response
+            response.status = 200
+
+            def getheader(name, default=None):
+                name = name.lower()
+                if name == "content-type":
+                    return "application/json"
+                if name == "content-encoding":
+                    return "identity"
+                if name == "transfer-encoding":
+                    return None
+                if name == "content-length":
+                    return "4"
+                return default
+
+            response.getheader.side_effect = getheader
+            response.length = 4
+            response.chunked = False
+            response.readinto.side_effect = read_error
+            return response
+
+        for read_error, kind, message in (
+            (TimeoutError(), "timeout", "HTTP request timed out."),
+            (
+                ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
+                "transport",
+                "HTTP transport failed while connecting or reading the response.",
+            ),
+            # Incomplete framing stays a validation failure, distinct from
+            # an actual connection failure.
+            (
+                IncompleteRead(b""),
+                "validation",
+                "Response body was incomplete or malformed.",
+            ),
+        ):
+            with self.subTest(kind=kind):
+                connection = MagicMock()
+                connection.getresponse.return_value = failing_response(read_error)
+                with (
+                    redirect_stderr(StringIO()),
+                    patch("apiweave.HTTPConnection", return_value=connection),
+                ):
+                    result = apiweave.execute_http_request(
+                        target,
+                        path,
+                        method="GET",
+                        headers={"accept": "application/json"},
+                        body=None,
+                        timeout=5,
+                        ca_bundle=None,
+                        max_response_bytes=apiweave.MIB,
+                    )
+                # The 200 metadata is retained independently of the later
+                # failure, and the classification follows the cause.
+                self.assertIsNotNone(result.metadata)
+                self.assertEqual(result.metadata.status, 200)
+                self.assertTrue(result.successful)
+                self.assertEqual(result.failure_kind, kind)
+                self.assertEqual(result.failure, message)
+                self.assertFalse(result.has_json)
+                self.assertIsNone(result.data)
+
+    def test_output_write_failure_is_a_presentation_failure(self):
+        """R1-04: a failed stdout write is controlled and never transport."""
+        with loopback_server() as (_server, url):
+            with (
+                redirect_stdout(StringIO()),
+                patch(
+                    "apiweave.display_url_body",
+                    side_effect=BrokenPipeError(errno.EPIPE, "Broken pipe"),
+                ),
+            ):
+                code, _stdout, _stderr = run_cli("--url", url, "--show-body")
+            self.assertEqual(code, 1)
+            self.assertIn("Could not write the response output: Broken pipe", _stderr)
+            # The output failure is not classified as an HTTP transport or
+            # response-validation outcome.
+            self.assertNotIn("HTTP transport failed", _stderr)
+            self.assertNotIn("invalid or unsupported JSON", _stderr)
+
+    def test_transport_failure_has_no_http_metadata(self):
+        # Port 1 on the loopback interface refuses connections without any
+        # external network activity.
+        result = self.result_for("http://127.0.0.1:1")
+        self.assertIsNone(result.metadata)
+        self.assertFalse(result.successful)
+        self.assertEqual(result.failure_kind, "transport")
+        self.assertEqual(
+            result.failure,
+            "HTTP transport failed while connecting or reading the response.",
+        )
+
+    def test_malformed_response_headers_classify_as_validation(self):
+        """R2-03: parser-rejected headers are validation, not transport."""
+        with loopback_server() as (server, url):
+            server.raw_responses["/overlong-header"] = (
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"X-Fixture: " + b"x" * 70000 + b"\r\n\r\n"
+            )
+            server.raw_responses["/bad-status"] = (
+                b"HTTP/1.1 NOT-A-STATUS\r\nConnection: close\r\n\r\n"
+            )
+            for path in ("/overlong-header", "/bad-status"):
+                with self.subTest(path=path):
+                    result = self.result_for(url, path)
+                    # No metadata is fabricated before a valid response,
+                    # and the diagnostic never echoes raw header content.
+                    self.assertIsNone(result.metadata)
+                    self.assertFalse(result.successful)
+                    self.assertEqual(result.failure_kind, "validation")
+                    self.assertEqual(
+                        result.failure, "Response headers were unparsable."
+                    )
+            code, _stdout, stderr = run_cli("--url", url + "/overlong-header")
+            self.assertEqual(code, 1)
+            self.assertIn("Response headers were unparsable.", stderr)
+            self.assertNotIn("transport", stderr)
+            self.assertNotIn("x" * 1000, stderr)
+
+    def test_initial_clean_disconnect_is_a_transport_failure(self):
+        """R3-03: a peer close before any response bytes is transport."""
+        with silent_listener() as url:
+            code, stdout, stderr = run_cli("--url", url)
+            self.assertEqual(code, 1)
+            self.assertIn(
+                "HTTP transport failed while connecting or reading the response.",
+                stderr,
+            )
+            self.assertNotIn("[INSPECT]", stderr)
+            self.assertNotIn("Traceback", stderr)
+            self.assertEqual(stdout, "")
+            # Structured level: no status or metadata is fabricated for a
+            # response that never started.
+            target, path = apiweave.url_request_target(url, ())
+            result = apiweave.execute_http_request(
+                target,
+                path,
+                method="GET",
+                headers={"accept": "application/json"},
+                body=None,
+                timeout=5,
+                ca_bundle=None,
+                max_response_bytes=apiweave.MIB,
+            )
+        self.assertIsNone(result.metadata)
+        self.assertFalse(result.successful)
+        self.assertEqual(result.failure_kind, "transport")
+        self.assertEqual(
+            result.failure,
+            "HTTP transport failed while connecting or reading the response.",
+        )
+
+    def test_disconnects_and_resets_stay_transport_failures(self):
+        """R2-03: peer disconnects keep transport classification."""
+        target, path = apiweave.url_request_target("http://127.0.0.1:1/", ())
+        for disconnect in (
+            RemoteDisconnected("Remote end closed connection without response"),
+            ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
+        ):
+            with self.subTest(disconnect=type(disconnect).__name__):
+                connection = MagicMock()
+                connection.getresponse.side_effect = disconnect
+                with (
+                    redirect_stderr(StringIO()),
+                    patch("apiweave.HTTPConnection", return_value=connection),
+                ):
+                    result = apiweave.execute_http_request(
+                        target,
+                        path,
+                        method="GET",
+                        headers={"accept": "application/json"},
+                        body=None,
+                        timeout=5,
+                        ca_bundle=None,
+                        max_response_bytes=apiweave.MIB,
+                    )
+                self.assertIsNone(result.metadata)
+                self.assertFalse(result.successful)
+                self.assertEqual(result.failure_kind, "transport")
+                self.assertEqual(
+                    result.failure,
+                    "HTTP transport failed while connecting or reading the response.",
+                )
+
+
+class DiagnosticIsolationTests(unittest.TestCase):
+    """R2-01: HTTP execution is independent of terminal diagnostics."""
+
+    def test_http_execution_succeeds_with_broken_terminal_streams(self):
+        with loopback_server() as (_server, url):
+            target, path = apiweave.url_request_target(url, ())
+            with (
+                patch("sys.stdout", BrokenStream()),
+                patch("sys.stderr", BrokenStream()),
+            ):
+                result = apiweave.execute_http_request(
+                    target,
+                    path,
+                    method="GET",
+                    headers={
+                        "accept": "application/json",
+                        "accept-encoding": "identity",
+                    },
+                    body=None,
+                    timeout=5,
+                    ca_bundle=None,
+                    max_response_bytes=apiweave.MIB,
+                )
+        self.assertIsNone(result.failure)
+        self.assertTrue(result.successful)
+        self.assertEqual(result.metadata.status, 200)
+        self.assertIn(b"fixture-body-value", result.body)
+
+    def test_stderr_failure_after_response_keeps_body_and_validated_json(self):
+        # The banner and the REQUEST announcement write four lines; the
+        # INSPECT write is the first one that fails.
+        with loopback_server() as (_server, url):
+            stderr = LimitedStream(fail_after=4)
+            with (
+                redirect_stdout(StringIO()) as stdout,
+                patch("sys.stderr", stderr),
+            ):
+                code = apiweave.main(("--url", url, "--show-body"))
+            self.assertEqual(code, 1)
+            # The complete received and validated body still reached stdout.
+            self.assertIn("fixture-body-value", stdout.getvalue())
+            self.assertNotIn("Traceback", stdout.getvalue())
+
+    def test_diagnostic_failure_does_not_mask_a_genuine_read_failure(self):
+        target, path = apiweave.url_request_target("http://127.0.0.1:1/", ())
+        connection = MagicMock()
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.status = 200
+        response.getheader.side_effect = lambda name, default=None: {
+            "content-type": "application/json",
+            "content-encoding": "identity",
+            "transfer-encoding": None,
+            "content-length": "4",
+        }.get(name.lower(), default)
+        response.length = 4
+        response.chunked = False
+        response.readinto.side_effect = ConnectionResetError(
+            errno.ECONNRESET, "Connection reset by peer"
+        )
+        connection.getresponse.return_value = response
+        with (
+            patch("sys.stdout", BrokenStream()),
+            patch("sys.stderr", BrokenStream()),
+            patch("apiweave.HTTPConnection", return_value=connection),
+        ):
+            result = apiweave.execute_http_request(
+                target,
+                path,
+                method="GET",
+                headers={"accept": "application/json"},
+                body=None,
+                timeout=5,
+                ca_bundle=None,
+                max_response_bytes=apiweave.MIB,
+            )
+        # The failed diagnostics changed neither the classification nor the
+        # retained response metadata.
+        self.assertEqual(result.failure_kind, "transport")
+        self.assertEqual(
+            result.failure,
+            "HTTP transport failed while connecting or reading the response.",
+        )
+        self.assertIsNotNone(result.metadata)
+        self.assertEqual(result.metadata.status, 200)
+
+    def test_failed_request_announcement_sends_no_network_activity(self):
+        with loopback_server() as (server, url):
+            # The banner succeeds (two writes); the REQUEST announcement
+            # itself is the first failing write.
+            with (
+                redirect_stdout(StringIO()) as stdout,
+                patch("sys.stderr", LimitedStream(fail_after=2)),
+            ):
+                code = apiweave.main(("--url", url))
+            self.assertEqual(code, 1)
+            self.assertEqual(server.requests, [])
+            self.assertEqual(stdout.getvalue(), "")
+
+    def test_request_inspect_error_ordering_remains_compatible(self):
+        with loopback_server() as (_server, url):
+            code, _stdout, stderr = run_cli("--url", url + "/missing")
+            self.assertEqual(code, 1)
+            request_at = stderr.index("[REQUEST]")
+            inspect_at = stderr.index("[INSPECT]")
+            error_at = stderr.index("Request returned HTTP 404")
+            self.assertLess(request_at, inspect_at)
+            self.assertLess(inspect_at, error_at)
+
+    def test_failed_stderr_is_not_retried_within_an_invocation(self):
+        """R3-01: one failed write stops all later diagnostics of the run."""
+        with loopback_server() as (_server, url):
+            stderr = LimitedStream(fail_after=4)
+            with redirect_stdout(StringIO()) as stdout, patch("sys.stderr", stderr):
+                code = apiweave.main(("--url", url + "/missing"))
+            self.assertEqual(code, 1)
+            # Banner (2) + REQUEST (2) succeeded; the INSPECT write failed;
+            # the HTTP status note, body report, and every later diagnostic
+            # were skipped instead of retried.
+            self.assertEqual(stderr.writes, 5)
+            self.assertIn("Root:", stdout.getvalue())
+
+    def test_invalid_snapshot_destination_with_failed_stderr_stays_controlled(self):
+        with loopback_server() as (_server, url):
+            stderr = LimitedStream(fail_after=2)
+            with (
+                TemporaryDirectory() as directory,
+                redirect_stdout(StringIO()) as stdout,
+                patch("sys.stderr", stderr),
+            ):
+                code = apiweave.main(
+                    (
+                        "--url",
+                        url,
+                        "--save-response",
+                        str(Path(directory) / "missing-dir" / "snapshot.json"),
+                    )
+                )
+            self.assertEqual(code, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            # The destination ERROR was attempted once after the banner and
+            # never retried; no exception escaped.
+            self.assertLessEqual(stderr.writes, 4)
+
+    def test_unresolved_pointer_with_failed_stderr_stays_controlled(self):
+        with loopback_server() as (_server, url):
+            stderr = LimitedStream(fail_after=4)
+            with redirect_stdout(StringIO()) as stdout, patch("sys.stderr", stderr):
+                code = apiweave.main(("--url", url, "--json-path", "/absent"))
+            self.assertEqual(code, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertLessEqual(stderr.writes, 5)
+
+    def test_invalid_declared_json_with_failed_stderr_keeps_raw_fallback(self):
+        with loopback_server() as (_server, url):
+            stderr = LimitedStream(fail_after=4)
+            with redirect_stdout(StringIO()) as stdout, patch("sys.stderr", stderr):
+                code = apiweave.main(("--url", url + "/broken-json", "--show-body"))
+            self.assertEqual(code, 1)
+            # The bounded raw-body fallback still reached stdout.
+            self.assertIn('"{"', stdout.getvalue())
+            self.assertLessEqual(stderr.writes, 5)
+
+    def test_non2xx_status_reported_before_body_read_failure(self):
+        """R4-02: the non-2xx diagnostic survives a later read failure."""
+        with loopback_server() as (_server, url):
+            code, _stdout, stderr = run_cli("--url", url + "/short-404")
+        self.assertEqual(code, 1)
+        self.assertIn("Request returned HTTP 404.", stderr)
+        self.assertIn("Response body was incomplete.", stderr)
+        inspect_at = stderr.index("[INSPECT]")
+        note_at = stderr.index("Request returned HTTP 404.")
+        failure_at = stderr.index("Response body was incomplete.")
+        self.assertLess(inspect_at, note_at)
+        self.assertLess(note_at, failure_at)
+
+    def test_snapshot_cleanup_warning_uses_invocation_sink(self):
+        """AW1400: the cleanup warning honours the invocation diagnostic sink."""
+
+        class FailingCleanup(tempfile.TemporaryDirectory):
+            def cleanup(self):
+                raise OSError(errno.EACCES, "Permission denied")
+
+        metadata = apiweave.ResponseMetadata(
+            source="HTTP", method="GET", status=200, media_type="application/json"
+        )
+        with TemporaryDirectory() as directory:
+            destination = Path(directory) / "snapshot.json"
+            with patch("apiweave.tempfile.TemporaryDirectory", FailingCleanup):
+                # A healthy sink: the cleanup warning is written and the
+                # publication stays successful.
+                healthy = apiweave.Diagnostics()
+                status = apiweave.save_response_snapshot(
+                    destination,
+                    apiweave.URL_SNAPSHOT_OPERATION,
+                    metadata,
+                    {"value": "fixture-body-value"},
+                    reporter=healthy.write,
+                )
+                self.assertEqual(status, 0)
+                self.assertTrue(destination.is_file())
+                self.assertTrue(healthy.ok)
+                # An already-failed sink: the warning is not retried, the
+                # publication stays successful, and the run surfaces the
+                # earlier diagnostic failure with a nonzero status.
+                destination.unlink()
+                broken = apiweave.Diagnostics()
+                broken.ok = False
+                status = apiweave.save_response_snapshot(
+                    destination,
+                    apiweave.URL_SNAPSHOT_OPERATION,
+                    metadata,
+                    {"value": "fixture-body-value"},
+                    reporter=broken.write,
+                )
+                self.assertEqual(status, 1)
+                self.assertTrue(destination.is_file())
+
+    def test_snapshot_reporting_failure_after_validated_response(self):
+        """R3-01: a failed snapshot [ OK ] diagnostic fails the run, once."""
+        with loopback_server() as (_server, url):
+            stderr = LimitedStream(fail_after=6)
+            with (
+                TemporaryDirectory() as directory,
+                redirect_stdout(StringIO()) as stdout,
+                patch("sys.stderr", stderr),
+            ):
+                code = apiweave.main(
+                    (
+                        "--url",
+                        url,
+                        "--save-response",
+                        str(Path(directory) / "snapshot.json"),
+                    )
+                )
+                snapshot = Path(directory) / "snapshot.json"
+                self.assertEqual(code, 1)
+                self.assertTrue(snapshot.is_file())
+                # Ordinary structural output is still shown; values stay
+                # reserved for the snapshot file itself.
+                self.assertIn("Root: object (1 field)", stdout.getvalue())
+                self.assertNotIn("fixture-body-value", stdout.getvalue())
+                # Banner (2) + REQUEST (2) + WARN (2) succeeded; the INSPECT
+                # write failed once, and the snapshot diagnostic shared the
+                # sink, so no further write reached the broken stream.
+                self.assertEqual(stderr.writes, 7)
+
+
+class CallerOwnedStreamsTests(unittest.TestCase):
+    """R3-02: reusable functions never replace a caller's output streams."""
+
+    def test_streams_without_fileno_do_not_leak_a_descriptor(self):
+        error = BrokenPipeError(errno.EPIPE, "Broken pipe")
+        before = open_fd_count()
+        with redirect_stdout(StringIO()):
+            # The exit-boundary redirect tolerates a missing fileno().
+            apiweave.redirect_broken_stdout_to_devnull()
+            message = apiweave.output_failure_message(error)
+        after = open_fd_count()
+        self.assertEqual(before, after)
+        self.assertIn("Could not write the response output", message)
+
+    def test_failed_dup2_still_closes_the_descriptor(self):
+        before = open_fd_count()
+        with patch(
+            "apiweave.os.dup2", side_effect=OSError(errno.EBADF, "Bad file descriptor")
+        ):
+            apiweave.redirect_broken_stdout_to_devnull()
+        after = open_fd_count()
+        self.assertEqual(before, after)
+
+    def test_programmatic_main_keeps_caller_stdout_after_output_failure(self):
+        with loopback_server() as (_server, url):
+            caller_stdout = StringIO()
+            original_stdout = sys.stdout
+            with (
+                redirect_stderr(StringIO()) as stderr,
+                patch("sys.stdout", caller_stdout),
+                patch(
+                    "apiweave.display_url_body",
+                    side_effect=BrokenPipeError(errno.EPIPE, "Broken pipe"),
+                ),
+                patch("apiweave.os.dup2") as dup2,
+            ):
+                code = apiweave.main(("--url", url, "--show-body"))
+        # The caller's stdout object and descriptor state survive the run,
+        # and no process-wide redirection ever happened.
+        self.assertEqual(code, 1)
+        self.assertIs(sys.stdout, original_stdout)
+        self.assertEqual(caller_stdout.getvalue(), "")
+        dup2.assert_not_called()
+        self.assertIn(
+            "Could not write the response output: Broken pipe", stderr.getvalue()
+        )
+
+    def test_run_console_is_the_only_exit_boundary_redirect(self):
+        class FlushBroken:
+            """A stream whose flush reports a broken pipe and has no fd."""
+
+            def fileno(self):
+                raise UnsupportedOperation("fileno")
+
+            def flush(self):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        with (
+            patch("apiweave.main", return_value=7) as main_mock,
+            patch("apiweave.redirect_broken_stdout_to_devnull") as redirect,
+        ):
+            # A healthy flush never redirects and returns main's status.
+            with redirect_stdout(StringIO()):
+                status = apiweave.run_console()
+            self.assertEqual(status, 7)
+            main_mock.assert_called_once_with()
+            redirect.assert_not_called()
+            # A broken-pipe flush at the boundary redirects exactly once
+            # and keeps an already nonzero status.
+            with patch("sys.stdout", FlushBroken()):
+                status = apiweave.run_console()
+            self.assertEqual(status, 7)
+            redirect.assert_called_once_with()
+            # A broken-pipe flush on a successful run becomes nonzero.
+            with (
+                patch("apiweave.main", return_value=0),
+                patch("sys.stdout", FlushBroken()),
+            ):
+                status = apiweave.run_console()
+            self.assertEqual(status, 1)
+            self.assertEqual(redirect.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ requires-python = ">=3.11.5"
 dynamic = ["version", "dependencies"]
 
 [project.scripts]
-apiweave = "apiweave:main"
+apiweave = "apiweave:run_console"
 
 [tool.setuptools]
 py-modules = [

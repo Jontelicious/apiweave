@@ -1,0 +1,13 @@
+{
+  "schema": "apiweave-workflow-v1",
+  "steps": [
+    {
+      "id": "pikachu",
+      "profile": "request-pikachu.json"
+    },
+    {
+      "id": "bulbasaur",
+      "profile": "request-bulbasaur.json"
+    }
+  ]
+}
