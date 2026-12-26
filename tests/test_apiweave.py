@@ -3843,6 +3843,14 @@ class ExistingModeTests(unittest.TestCase):
                 self.assertEqual(
                     S_IMODE(output.stat().st_mode), S_IMODE(reference.stat().st_mode)
                 )
+                output.write_bytes(b"existing export")
+                status, _, stderr = run_cli(
+                    "--limit", "1", "--export-json", str(output)
+                )
+                self.assertEqual(status, 1)
+                self.assertIn("Could not export JSON", stderr)
+                self.assertEqual(output.read_bytes(), b"existing export")
+                self.assertEqual(send.call_count, 3)
 
     def test_offline_openapi_smoke(self):
         with TemporaryDirectory() as directory:
@@ -3869,6 +3877,201 @@ class ExistingModeTests(unittest.TestCase):
             self.assertNotIn("[INSPECT]", stderr)
             https.assert_not_called()
             session.assert_not_called()
+
+
+class PokeapiPaginationTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        cache = patch.dict(os.environ, {"XDG_CACHE_HOME": directory.name})
+        cache.start()
+        self.addCleanup(cache.stop)
+        session = patch("apiweave.requests.Session")
+        self.session = session.start()
+        self.addCleanup(session.stop)
+        transport = self.session.return_value.__enter__.return_value
+        transport.merge_environment_settings.return_value = {"stream": True}
+        self.send = transport.get_adapter.return_value.send
+        self.send.side_effect = self.respond
+        self.responses = {}
+
+    def respond(self, request, **kwargs):
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.headers["Content-Type"] = "application/json"
+        data = self.responses[request.url]
+        response.status_code = 404 if data is None else 200
+        response.raw = BytesIO(json.dumps(data).encode("utf-8"))
+        return response
+
+    def page(self, limit, offset, names):
+        base = "https://pokeapi.co/api/v2/"
+        page_url = f"{base}pokemon-species/?limit={limit}&offset={offset}"
+        results = []
+        expected_urls = [page_url]
+        self.responses[page_url] = {
+            "results": results,
+            "next": f"{base}pokemon-species/?page=2",
+        }
+        for index, name in enumerate(names, offset + 1):
+            species_url = f"{base}pokemon-species/{index}/"
+            chain_url = f"{base}evolution-chain/{index}/"
+            results.append({"name": name, "url": species_url})
+            self.responses[species_url] = {
+                "name": name,
+                "evolution_chain": {"url": chain_url},
+            }
+            self.responses[chain_url] = {
+                "chain": {"species": {"name": name}, "evolves_to": []}
+            }
+            expected_urls.extend((species_url, chain_url))
+        return expected_urls
+
+    def assert_requests(self, expected):
+        self.assertEqual(
+            [call.args[0].url for call in self.send.call_args_list], expected
+        )
+
+    def assert_results(self, stdout, names):
+        self.assertEqual(
+            [line for line in stdout.splitlines() if line.startswith("RESULT")],
+            [f"RESULT | Evolution family for {name}" for name in names],
+        )
+
+    def test_limit_and_offset_preserve_default_and_process_the_requested_page(self):
+        for index, (args, limit, offset, names) in enumerate(
+            (
+                ((), 1, 0, ("seed",)),
+                (("--limit", "1"), 1, 0, ("seed",)),
+                (("--limit", "3"), 3, 0, ("seed", "leaf", "bloom")),
+                (("--offset", "3"), 1, 3, ("spark",)),
+                (("--limit", "3", "--offset", "3"), 3, 3, ("spark", "ember", "flame")),
+            )
+        ):
+            with (
+                self.subTest(args=args),
+                patch.dict(
+                    os.environ, {"XDG_CACHE_HOME": str(self.directory / str(index))}
+                ),
+            ):
+                self.send.reset_mock()
+                urls = self.page(limit, offset, names)
+                status, stdout, stderr = run_cli(*args)
+                self.assertEqual(status, 0, stderr)
+                self.assert_results(stdout, names)
+                self.assert_requests(urls)
+                self.assertEqual(stderr.count(apiweave.BANNER), 1)
+                if offset == 0 and limit == 1:
+                    self.assertEqual(
+                        stdout, "\nRESULT | Evolution family for seed\nseed\n"
+                    )
+                    self.assertEqual(
+                        stderr.splitlines()[-7:],
+                        [
+                            "[INFO] PokéAPI species evolution | limit=1 offset=0",
+                            "[1/3] Loading species list...",
+                            "[ OK ] Selected seed (HTTP)",
+                            "[2/3] Loading species details...",
+                            "[ OK ] Found evolution-chain URL for seed (HTTP)",
+                            "[3/3] Loading evolution chain...",
+                            "[ OK ] Parsed evolution tree (HTTP)",
+                        ],
+                    )
+
+    def test_shared_chain_uses_cache_in_the_same_run_and_on_repeat(self):
+        page, seed, chain, leaf, _ = self.page(2, 0, ("seed", "leaf"))
+        self.responses[leaf]["evolution_chain"]["url"] = chain
+        self.responses[chain]["chain"]["evolves_to"].append(
+            {"species": {"name": "leaf"}, "evolves_to": []}
+        )
+        args = ("--limit", "2", "--inspect")
+        status, stdout, stderr = run_cli(*args)
+        self.assertEqual(status, 0, stderr)
+        self.assert_results(stdout, ("seed", "leaf"))
+        self.assertIn("[SPECIES 1/2] seed", stderr)
+        self.assertIn("[SPECIES 2/2] leaf", stderr)
+        self.assertEqual(stdout.count("`-- leaf"), 2)
+        self.assertEqual(stderr.count("[INSPECT] HTTP"), 4)
+        self.assertEqual(stderr.count("[INSPECT] cache"), 1)
+        self.assert_requests([page, seed, chain, leaf])
+        self.send.reset_mock()
+        cached_status, cached_stdout, stderr = run_cli(*args)
+        self.assertEqual((cached_status, cached_stdout), (0, stdout))
+        self.assertEqual(stderr.count("[INSPECT] cache"), 5)
+        self.send.assert_not_called()
+
+    def test_shared_chain_missing_second_species_refetches_once_and_stops(self):
+        page, seed, chain, leaf, *_ = self.page(3, 0, ("seed", "leaf", "bloom"))
+        self.responses[leaf]["evolution_chain"]["url"] = chain
+
+        status, stdout, stderr = run_cli("--limit", "3")
+
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout, "\nRESULT | Evolution family for seed\nseed\n")
+        self.assertIn(
+            "[ERROR 3/3] leaf: Evolution chain does not contain leaf.", stderr
+        )
+        self.assert_requests([page, seed, chain, leaf, chain])
+
+    def test_empty_short_and_oversized_pages_do_not_fetch_the_next_page(self):
+        for limit, names in (
+            (3, ()),
+            (3, ("seed", "leaf")),
+            (20, tuple(f"species-{index}" for index in range(21))),
+        ):
+            with self.subTest(limit=limit, returned=len(names)):
+                self.send.reset_mock()
+                offset = len(names)
+                urls = self.page(limit, offset, names)
+                if len(names) > limit:
+                    self.responses[urls[0]]["results"][-1] = None
+                status, stdout, stderr = run_cli(
+                    "--limit", str(limit), "--offset", str(offset)
+                )
+                self.assertEqual(status, 0 if names else 1, stderr)
+                self.assert_results(stdout, names[:limit])
+                self.assert_requests(urls[: 1 + 2 * limit])
+                if not names:
+                    self.assertIn(
+                        "[ERROR 1/3] No species found. Try a smaller --offset.", stderr
+                    )
+
+    def test_invalid_page_entries_stop_before_dependent_requests(self):
+        for field, value, message in (
+            ("name", "Invalid name", "Invalid species name"),
+            ("url", "https://example.invalid/", "Expected an HTTPS resource URL"),
+        ):
+            with self.subTest(field=field):
+                self.send.reset_mock()
+                page, *_ = self.page(2, 0, ("seed", "leaf"))
+                self.responses[page]["results"][1][field] = value
+                status, stdout, stderr = run_cli("--limit", "2")
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn(f"[ERROR 1/3] Species entry 2: {message}", stderr)
+                self.assert_requests([page])
+
+    def test_dependent_failure_leaves_completed_results_and_stops_the_run(self):
+        urls = self.page(3, 0, ("seed", "leaf", "bloom"))
+        self.responses[urls[4]] = None
+        status, stdout, stderr = run_cli("--limit", "3")
+        self.assertEqual(status, 1)
+        self.assert_results(stdout, ("seed",))
+        self.assertIn("[ERROR 3/3] leaf: PokéAPI returned HTTP 404.", stderr)
+        self.assertNotIn("try a smaller --offset", stderr)
+        self.assertNotIn("[SPECIES 3/3]", stderr)
+        self.assert_requests(urls[:5])
+
+    def test_multi_species_export_is_rejected_offline(self):
+        destination = self.directory / "result.json"
+        status, stdout, stderr = run_cli(
+            "--limit", "2", "--export-json", str(destination)
+        )
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("--export-json requires --limit 1", stderr)
+        self.session.assert_not_called()
+        self.assertEqual(list(self.directory.iterdir()), [])
 
 
 if __name__ == "__main__":

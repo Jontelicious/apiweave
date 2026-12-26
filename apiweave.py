@@ -556,11 +556,17 @@ def species_name(data):
     return name
 
 
-def select_species(data):
+def select_species(data, limit):
     results = field(data, "results", list)
-    if not results:
-        return None
-    return species_name(results[0]), resource_url(results[0])
+    selected = []
+    for index, result in enumerate(results[:limit], 1):
+        try:
+            selected.append((species_name(result), resource_url(result)))
+        except ValueError as error:
+            if limit == 1:
+                raise
+            raise ResponseError(f"Species entry {index}: {error}") from None
+    return selected
 
 
 def species_details(data, selected_name):
@@ -745,36 +751,50 @@ def run_pokeapi(limit, offset, *, export_json=None, inspect_responses=False):
     on_response = report_inspection if inspect_responses else None
     report("[INFO]", f"PokéAPI species evolution | limit={limit} offset={offset}")
     stage = "1/3"
+    species_context = ""
     try:
         report(f"[{stage}]", "Loading species list...")
         selected, cached = get_json(
             SPECIES_LIST_URL,
-            select_species,
+            lambda data: select_species(data, limit),
             params={"limit": limit, "offset": offset},
             on_response=on_response,
         )
-        if selected is None:
+        if not selected:
             raise ResponseError("No species found. Try a smaller --offset.")
-        name, species_url = selected
-        report_success(f"Selected {name}", cached)
+        count = len(selected)
+        selection = selected[0][0] if count == 1 else f"{count} species"
+        report_success(f"Selected {selection}", cached)
 
-        stage = "2/3"
-        report(f"[{stage}]", "Loading species details...")
-        chain_url, cached = get_json(
-            species_url,
-            lambda data: species_details(data, name),
-            on_response=on_response,
-        )
-        report_success(f"Found evolution-chain URL for {name}", cached)
+        for index, (name, species_url) in enumerate(selected, 1):
+            if count > 1:
+                report(f"[SPECIES {index}/{count}]", name)
+                species_context = f"{name}: "
 
-        stage = "3/3"
-        report(f"[{stage}]", "Loading evolution chain...")
-        tree, cached = get_json(
-            chain_url,
-            lambda data: evolution_family(data, name),
-            on_response=on_response,
-        )
-        report_success("Parsed evolution tree", cached)
+            stage = "2/3"
+            report(f"[{stage}]", "Loading species details...")
+            chain_url, cached = get_json(
+                species_url,
+                lambda data, selected_name=name: species_details(data, selected_name),
+                on_response=on_response,
+            )
+            report_success(f"Found evolution-chain URL for {name}", cached)
+
+            stage = "3/3"
+            report(f"[{stage}]", "Loading evolution chain...")
+            tree, cached = get_json(
+                chain_url,
+                lambda data, selected_name=name: evolution_family(data, selected_name),
+                on_response=on_response,
+            )
+            report_success("Parsed evolution tree", cached)
+            heading = colour_text("RESULT", LAVENDER, sys.stdout)
+            try:
+                print(f"\n{heading} | Evolution family for {name}")
+                print("\n".join(format_evolution(tree)))
+            except OSError as error:
+                report_diagnostic("[ERROR]", output_failure_message(error), RED)
+                return 1
     except requests.exceptions.Timeout:
         message = "PokéAPI request timed out. Try again later."
     except requests.exceptions.SSLError:
@@ -802,9 +822,6 @@ def run_pokeapi(limit, offset, *, export_json=None, inspect_responses=False):
     except RecursionError:
         message = "PokéAPI returned JSON nested too deeply."
     else:
-        heading = colour_text("RESULT", LAVENDER, sys.stdout)
-        print(f"\n{heading} | Evolution family for {name}")
-        print("\n".join(format_evolution(tree)))
         if export_json is not None:
             destination = repr(str(export_json))
             try:
@@ -819,7 +836,7 @@ def run_pokeapi(limit, offset, *, export_json=None, inspect_responses=False):
             report("[ OK ]", f"Saved JSON to {destination}", GREEN)
         return 0
 
-    report(f"[ERROR {stage}]", message, RED)
+    report(f"[ERROR {stage}]", f"{species_context}{message}", RED)
     return 1
 
 
@@ -2953,25 +2970,30 @@ def main(argv=None):
         "suppressing body and JSON display (cannot be combined with "
         "--show-body, --show-headers, --json-path, --depth, or --max-items)",
     )
-    pokeapi_group = parser.add_argument_group("PokéAPI options")
+    pokeapi_group = parser.add_argument_group(
+        "PokéAPI options",
+        "Demonstrate pagination and dependent requests using one species page. "
+        "Each selected species needs up to two more requests; fresh cached "
+        "responses, including shared evolution chains, replace requests.",
+    )
     pokeapi_group.add_argument(
         "--limit",
         type=int,
         default=argparse.SUPPRESS,
-        help="PokéAPI species page size (1-20; default: 1)",
+        help="Maximum number of species to retrieve and process (1-20; default: 1)",
     )
     pokeapi_group.add_argument(
         "--offset",
         type=int,
         default=argparse.SUPPRESS,
-        help="PokéAPI zero-based starting position (default: 0)",
+        help="Zero-based starting position in the species list (default: 0)",
     )
     pokeapi_group.add_argument(
         "--export-json",
         type=file_path,
         metavar="FILE",
         default=argparse.SUPPRESS,
-        help="Save the PokéAPI result to a new JSON file",
+        help="Save the PokéAPI result to a new JSON file (requires --limit 1)",
     )
     pokeapi_group.add_argument(
         "--inspect",
@@ -3164,6 +3186,8 @@ def main(argv=None):
         parser.usage_error("--limit must be between 1 and 20")
     if offset < 0:
         parser.usage_error("--offset must be 0 or greater")
+    if limit > 1 and "export_json" in args:
+        parser.usage_error("--export-json requires --limit 1 (the default)")
     request_body = None
     if operation == "postman-echo-post":
         if "param" in args:

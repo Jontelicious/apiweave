@@ -38,6 +38,10 @@ equivalent way to run the demonstration from the checkout.
 This is the original Laboration 1 functionality, retained in the current
 application for instructors and other evaluators. It uses the public
 [PokéAPI](https://pokeapi.co/v2), not the school's original flag challenge.
+PokéAPI is an example of APIWeave's pagination, dependent requests, response
+validation, and caching.
+
+With the default limit of one, the demonstration has three stages:
 
 1. Retrieve the species list using `limit` and `offset` query parameters.
 2. Extract the selected species URL and retrieve its details.
@@ -82,7 +86,8 @@ apiweave --url https://jsonplaceholder.typicode.com/posts/1
 apiweave --help
 ```
 
-The first command follows the first species in the requested page.
+The first command processes the fourth and fifth species in order. With no
+arguments, APIWeave processes only the first species.
 
 ## Contents
 
@@ -120,8 +125,8 @@ The first command follows the first species in the requested page.
 - Response output control with `--url` and `--profile`: `--headers-only` for
   header-only display, and `--json-path`, `--depth` and `--max-items` for JSON
   display control, shared with offline JSON inspection.
-- PokéAPI evolution-chain workflow with response caching, metadata inspection,
-  and optional JSON export.
+- PokéAPI demonstration with single-page pagination, dependent requests,
+  response caching, metadata inspection, and optional single-species JSON export.
 - Fixed public demo requests (JSONPlaceholder, Postman Echo) with automatic
   HTTP response metadata and optional snapshot saving.
 - Offline inspection of local OpenAPI 3.x documents with method and path
@@ -253,12 +258,14 @@ python apiweave.py --version
 python apiweave.py --help
 ```
 
-- `--limit N`: request a page of 1–20 species. Defaults to `1`.
+- `--limit N`: request and process up to `N` species from one page. Range: 1–20.
+  Defaults to `1`.
 - `--offset N`: start at this zero-based position in the species list. Defaults to
-  `0`. The program follows the **first** species on the requested page.
+  `0`. For example, `--offset 3` alone processes the fourth species.
 - `--inspect`: show response metadata for each PokéAPI stage.
 - `--export-json FILE`: save the result to a new JSON file after a successful
-  run. The usual terminal result still appears.
+  run. Requires `--limit 1` (the default). Higher limits with export exit `2`
+  before any network activity. The usual terminal result still appears.
 - `--request OPERATION`: send one fixed public demo GET or POST and show response metadata.
 - `--url URL`: send one request to an authorized API. See [General-purpose HTTP
   requests](#general-purpose-http-requests) for its options.
@@ -447,7 +454,7 @@ bulbasaur
 Run `python apiweave.py --inspect` to show the source, HTTP method, status,
 standard reason phrase, media type, duration, and decoded body size for each
 completed PokéAPI request. Inspection sends no additional requests. It writes
-to stderr and can be combined with `--limit`, `--offset`, and `--export-json`.
+to stderr and can be combined with `--limit`, `--offset`, or single-species export.
 
 Duration is wall-clock time measured with a monotonic timer around the Requests
 request. It includes connection setup when needed, response headers, and body
@@ -1607,11 +1614,19 @@ displaying their values.
 ## How the requests depend on each other
 
 1. Request `https://pokeapi.co/api/v2/pokemon-species/` with `limit` and `offset`.
-   Read the resource URL from `results[0].url`.
-2. Request that species URL. Check that the response names the selected species,
-   then read `evolution_chain.url`.
-3. Request that evolution-chain URL. Traverse `chain` and each node's `evolves_to`
-   list to build the family tree. Check that it contains the selected species.
+   Validate names and resource URLs from `results` in page order, up to the
+   requested limit.
+2. For each selected species, request its resource URL. Check that the
+   response names the selected species, then read `evolution_chain.url`.
+3. Request that evolution-chain URL. Traverse `chain` and each node's
+   `evolves_to` list to build the family tree. Check that it contains the
+   selected species. Show the tree before processing the next species.
+
+APIWeave processes one page and never follows pagination links. A short page
+processes the species it contains. An empty page reports that no species were
+found and exits `1`. A failure stops the run; completed trees remain visible.
+The maximum is one page request plus two requests per selected species, up to
+41 HTTP requests at `--limit 20`. Cache hits reduce that count.
 
 PokéAPI requests do not use `.netrc` credentials. Requests still honours
 environment proxy and CA bundle settings.
@@ -1621,7 +1636,8 @@ It reuses them for 24 hours to follow PokéAPI's fair-use policy. Cache files li
 in `$XDG_CACHE_HOME/apiweave` if `XDG_CACHE_HOME` is an absolute path, or in
 `~/.cache/apiweave` otherwise. Each stage reports `(HTTP)` or `(cache)`.
 Mismatched details or chains are rejected before they are saved. If a cached
-response fails validation, APIWeave fetches a fresh copy.
+response fails validation, APIWeave fetches a fresh copy. Species sharing an
+evolution-chain URL can reuse its validated response within the same run.
 
 ## Architecture
 
