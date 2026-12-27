@@ -1,0 +1,2 @@
+include docs/banner.png
+include examples/*.html examples/*.json examples/*.txt examples/*.xml

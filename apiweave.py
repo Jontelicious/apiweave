@@ -207,7 +207,7 @@ SENSITIVE_RESPONSE_HEADERS = {
     "www-authenticate",
 }
 
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -1436,12 +1436,19 @@ def url_request_target(url, params, *, url_option="--url", param_option="--param
                 f"{param_option} #{index} contains a control or invalid character"
             )
         pairs.append((key, value))
+    request_target = f"{path}?{query}" if "?" in url else path
+    return target, append_request_query(request_target, pairs)
+
+
+def append_request_query(request_target, pairs):
+    """Append validated pairs to a request target, preserving its path and query."""
     if pairs:
-        query = f"{query}&{urlencode(pairs)}" if query else urlencode(pairs)
-    request_target = f"{path}?{query}" if query or "?" in url else path
+        path, _, query = request_target.partition("?")
+        encoded = urlencode(pairs)
+        request_target = f"{path}?{query}&{encoded}" if query else f"{path}?{encoded}"
     if len(request_target) > MAX_URL_BYTES:
         raise ValueError("Encoded request target exceeds the 8 KiB limit")
-    return target, request_target
+    return request_target
 
 
 def url_request_headers(scheme, literal, environment, *, literal_option="--header"):
@@ -2232,9 +2239,12 @@ def run_profile_mode(parser, args):
 
 
 WORKFLOW_SCHEMA = "apiweave-workflow-v1"
+WORKFLOW_SCHEMA_V2 = "apiweave-workflow-v2"
 # The whole workflow document is bounded separately from each profile.
 WORKFLOW_MAX_BYTES = 128 * 1024
 WORKFLOW_MAX_STEPS = 8
+WORKFLOW_MAX_BINDINGS = 8
+WORKFLOW_MAX_VALUE_BYTES = 1024
 WORKFLOW_FIELDS = {"schema", "steps"}
 WORKFLOW_STEP_FIELDS = {"id", "profile"}
 # Terminal-safe step identifiers, printed verbatim in reports: ASCII letters,
@@ -2243,24 +2253,28 @@ WORKFLOW_STEP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 class WorkflowError(ValueError):
-    """The workflow document could not be read or validated."""
+    """A workflow definition or response binding is invalid."""
+
+
+@dataclass(frozen=True)
+class WorkflowQueryBinding:
+    """A static query name and pointer into one earlier step's JSON."""
+
+    name: str
+    step: str
+    pointer: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class WorkflowStep:
-    """One validated workflow step, fully prepared for the request core.
-
-    Only the prepared request information the step executes is retained:
-    the request target and path, the validated headers, the method, and the
-    terminal-safe identifier used in reports. GET and HEAD steps never
-    carry a request body.
-    """
+    """A validated static request and any query bindings to resolve at runtime."""
 
     id: str
     method: str
     target: object
     request_path: str
     headers: dict
+    query_from: tuple[WorkflowQueryBinding, ...] = ()
 
 
 def workflow_origin(target):
@@ -2280,7 +2294,55 @@ def workflow_origin(target):
     )
 
 
-def prepare_workflow_step(step, index, directory):
+def parse_workflow_bindings(query_from, earlier_steps):
+    """Check all binding definitions without using any response data."""
+    if not isinstance(query_from, list) or len(query_from) > WORKFLOW_MAX_BINDINGS:
+        raise WorkflowError(
+            f"query_from must be an array of up to {WORKFLOW_MAX_BINDINGS} bindings."
+        )
+
+    bindings = []
+    seen = set()
+    for index, binding in enumerate(query_from, start=1):
+        label = f"query_from binding #{index}"
+        if not isinstance(binding, dict) or set(binding) != {"name", "step", "pointer"}:
+            raise WorkflowError(
+                f"{label} must contain exactly name, step, and pointer."
+            )
+        name, source, pointer = binding["name"], binding["step"], binding["pointer"]
+        if (
+            not isinstance(name, str)
+            or not name
+            or "=" in name
+            or any(category(char) in {"Cc", "Cf", "Cs"} for char in name)
+        ):
+            raise WorkflowError(
+                f"{label} requires a valid nonempty query parameter name."
+            )
+        if credential_header_name(name):
+            raise WorkflowError(f"{label} uses a credential-like query parameter name.")
+        if name in seen:
+            raise WorkflowError(f"{label} repeats a binding name.")
+        if not isinstance(source, str) or source not in earlier_steps:
+            raise WorkflowError(f"{label} must reference an earlier step.")
+        if earlier_steps[source].method == "HEAD":
+            raise WorkflowError(f"{label} cannot use a HEAD step as its source.")
+        if not isinstance(pointer, str) or any(
+            category(char) == "Cs" for char in pointer
+        ):
+            raise WorkflowError(
+                f"{label} requires a valid Unicode JSON Pointer string."
+            )
+        try:
+            path = parse_pointer(pointer)
+        except SnapshotError as error:
+            raise WorkflowError(f"{label}: {error}") from None
+        bindings.append(WorkflowQueryBinding(name, source, path))
+        seen.add(name)
+    return tuple(bindings)
+
+
+def prepare_workflow_step(step, index, directory, earlier_steps):
     """Prepare one already id-validated step for the request core.
 
     Reuses the existing request-profile parser restricted to GET and HEAD,
@@ -2315,6 +2377,16 @@ def prepare_workflow_step(step, index, directory):
             (),
             literal_option=f"Workflow step '{identifier}' header",
         )
+        bindings = parse_workflow_bindings(step.get("query_from", []), earlier_steps)
+        if len(profile.params) + len(bindings) > MAX_URL_FIELDS:
+            raise WorkflowError(
+                f"Static parameters and query bindings exceed {MAX_URL_FIELDS} entries."
+            )
+        if bindings:
+            # Even empty values must fit before the workflow is allowed to start.
+            append_request_query(
+                request_path, [(binding.name, "") for binding in bindings]
+            )
     except ValueError as error:
         raise WorkflowError(f"Workflow step '{identifier}': {error}") from None
     return WorkflowStep(
@@ -2323,6 +2395,7 @@ def prepare_workflow_step(step, index, directory):
         target=target,
         request_path=request_path,
         headers=headers,
+        query_from=bindings,
     )
 
 
@@ -2331,8 +2404,8 @@ def parse_workflow(path):
 
     Reuses the bounded regular-file reader, the strict JSON decoder and
     nesting safeguards of the offline modes, and the existing request-profile
-    parsing. Returns the prepared steps; the caller executes them in declared
-    order without rereading anything.
+    parsing. Returns the ordered static steps and the extractions required
+    after each source response. Execution never rereads the files.
     """
     try:
         data = read_local_bytes(path, WORKFLOW_MAX_BYTES, WorkflowError)
@@ -2363,8 +2436,11 @@ def parse_workflow(path):
         raise WorkflowError(
             "Workflow must contain exactly the fields schema and steps."
         )
-    if document["schema"] != WORKFLOW_SCHEMA:
-        raise WorkflowError("Expected an apiweave-workflow-v1 workflow schema.")
+    schema = document["schema"]
+    if schema not in (WORKFLOW_SCHEMA, WORKFLOW_SCHEMA_V2):
+        raise WorkflowError(
+            "Expected an apiweave-workflow-v1 workflow schema or apiweave-workflow-v2."
+        )
     steps = document["steps"]
     if not isinstance(steps, list) or not 1 <= len(steps) <= WORKFLOW_MAX_STEPS:
         raise WorkflowError(
@@ -2378,9 +2454,16 @@ def parse_workflow(path):
     for index, step in enumerate(steps, start=1):
         if not isinstance(step, dict):
             raise WorkflowError(f"Workflow step #{index} must be a JSON object.")
-        if set(step) != WORKFLOW_STEP_FIELDS:
+        if schema == WORKFLOW_SCHEMA and set(step) != WORKFLOW_STEP_FIELDS:
             raise WorkflowError(
                 f"Workflow step #{index} must contain exactly the fields id and profile."
+            )
+        if schema == WORKFLOW_SCHEMA_V2 and (
+            not WORKFLOW_STEP_FIELDS <= step.keys()
+            or step.keys() - WORKFLOW_STEP_FIELDS - {"query_from"}
+        ):
+            raise WorkflowError(
+                f"Workflow step #{index} requires id and profile and allows only query_from."
             )
         identifier = step["id"]
         if not isinstance(identifier, str) or not WORKFLOW_STEP_ID.fullmatch(
@@ -2397,18 +2480,51 @@ def parse_workflow(path):
         seen.add(identifier)
 
     directory = Path(path).parent
-    prepared = [
-        prepare_workflow_step(step, index, directory)
-        for index, step in enumerate(steps, start=1)
-    ]
-    if len({workflow_origin(step.target) for step in prepared}) > 1:
+    prepared = {}
+    extractions = {}
+    for index, step in enumerate(steps, start=1):
+        request = prepare_workflow_step(step, index, directory, prepared)
+        prepared[request.id] = request
+        for binding in request.query_from:
+            extractions.setdefault(binding.step, []).append(
+                (binding.pointer, request.id, binding.name)
+            )
+    if len({workflow_origin(step.target) for step in prepared.values()}) > 1:
         raise WorkflowError(
             "Workflow steps must share one origin: scheme, host, and port."
         )
-    return prepared
+    return list(prepared.values()), extractions
 
 
-def run_workflow_step(step, *, diag, timeout, max_response_bytes):
+def workflow_query_value(result, pointer):
+    """Select one bounded scalar without exposing response content in errors."""
+    if not result.has_json:
+        raise WorkflowError("Source response has no validated JSON.")
+    value = resolve_pointer(result.data, pointer)
+    if type(value) is int:
+        if not -(2**63) <= value < 2**63:
+            raise WorkflowError("Selected integer is outside the signed 64-bit range.")
+        return str(value)
+    if not isinstance(value, str):
+        raise WorkflowError(
+            "Selected value must be a string or a signed 64-bit integer."
+        )
+    try:
+        if (
+            len(value) > WORKFLOW_MAX_VALUE_BYTES
+            or len(value.encode("utf-8")) > WORKFLOW_MAX_VALUE_BYTES
+        ):
+            raise WorkflowError(
+                f"Selected string exceeds {WORKFLOW_MAX_VALUE_BYTES} UTF-8 bytes."
+            )
+    except UnicodeEncodeError:
+        raise WorkflowError("Selected string contains invalid Unicode.") from None
+    if any(category(char) in {"Cc", "Cf"} for char in value):
+        raise WorkflowError("Selected string contains a prohibited control character.")
+    return value
+
+
+def run_workflow_step(step, *, diag, timeout, max_response_bytes, extractions, pending):
     """Execute one prepared step; return its outcome message and reporter.
 
     The message is None exactly when the step succeeded. reason_reported is
@@ -2419,9 +2535,20 @@ def run_workflow_step(step, *, diag, timeout, max_response_bytes):
     applicable response validation: valid HTML, plain text, empty
     responses, and JSON null are successful outcomes, while malformed
     declared JSON, oversized bodies, transport failures, and non-2xx
-    statuses fail. Outcome decisions use the structured HttpRequestResult
-    only; no output is parsed.
+    statuses fail. Required bindings are part of source-step completion,
+    separate from the HTTP outcome. Only extracted scalars outlive the step.
     """
+    request_path = step.request_path
+    if step.query_from:
+        values = pending.pop(step.id)
+        try:
+            # Bound data reaches only the encoder, never the static destination.
+            request_path = append_request_query(
+                request_path,
+                [(binding.name, values[binding.name]) for binding in step.query_from],
+            )
+        except ValueError as error:
+            return f"Workflow binding failed: {error}", False, diag.ok
     if not diag.write(
         "[REQUEST]",
         f"{step.method} {step.target.scheme}://{step.target.netloc}",
@@ -2433,7 +2560,7 @@ def run_workflow_step(step, *, diag, timeout, max_response_bytes):
         return "Could not write the step request announcement.", False, False
     result = execute_http_request(
         step.target,
-        step.request_path,
+        request_path,
         method=step.method,
         headers=step.headers,
         body=None,
@@ -2471,15 +2598,22 @@ def run_workflow_step(step, *, diag, timeout, max_response_bytes):
         # A failed stdout write is a presentation failure; it is never
         # classified as an HTTP transport or validation outcome.
         return output_failure_message(error), False, diag.ok
+    try:
+        for pointer, destination, name in extractions:
+            pending.setdefault(destination, {})[name] = workflow_query_value(
+                result, pointer
+            )
+    except (WorkflowError, SnapshotError) as error:
+        return f"Workflow binding failed: {error}", False, diag.ok
     return None, False, diag.ok
 
 
 def run_workflow_mode(parser, args):
     """Execute a validated workflow: exactly one request per step, in order.
 
-    Every step is validated and prepared before the first request, the
-    banner is rendered once, and the run stops at the first failure while
-    the summary reports completed, failed, and unexecuted steps.
+    Static step configuration is validated before the first request.
+    Execution resolves bindings and stops at the first failure. The banner
+    appears once, and the summary counts completed, failed, and unexecuted steps.
     """
     if len(args["workflow"]) != 1:
         parser.usage_error("--workflow may be specified only once")
@@ -2496,7 +2630,7 @@ def run_workflow_mode(parser, args):
             f"--max-response-size must be between 1 and {MAX_RESPONSE_MIB} MiB"
         )
     try:
-        steps = parse_workflow(args["workflow"][0])
+        steps, extractions = parse_workflow(args["workflow"][0])
     except WorkflowError as error:
         parser.usage_error(str(error))
 
@@ -2509,6 +2643,8 @@ def run_workflow_mode(parser, args):
     total = len(steps)
     completed = failed = 0
     diag = Diagnostics()
+    # Each destination consumes its own scalars; no HttpRequestResult survives a step.
+    pending = {}
     for index, step in enumerate(steps, start=1):
         if not diag.ok:
             # The diagnostic stream failed: stop before sending further
@@ -2520,6 +2656,8 @@ def run_workflow_mode(parser, args):
             diag=diag,
             timeout=timeout,
             max_response_bytes=max_response_mib * MIB,
+            extractions=extractions.get(step.id, ()),
+            pending=pending,
         )
         if message is None:
             completed += 1
@@ -2647,14 +2785,15 @@ def main(argv=None):
         action="append",
         metavar="FILE",
         default=argparse.SUPPRESS,
-        help="Run one to eight ordered GET or HEAD steps from a local JSON "
-        "workflow (schema apiweave-workflow-v1); every step is validated and "
-        "prepared before the first request, all steps must share one "
-        "normalized origin, and each step references an apiweave-request-v1 "
-        "profile file; only executed steps send network requests, execution "
-        "stops at the first failure, and successful responses need not "
-        "contain JSON, so inspect and trust the workflow and every profile "
-        "it references; accepts --timeout and --max-response-size",
+        help="Run up to eight same-origin GET or HEAD request profiles "
+        "(apiweave-workflow-v1 or apiweave-workflow-v2). Static configuration "
+        "is checked before networking. V2 query_from entries (name, step, "
+        "pointer) select JSON values by JSON Pointer from earlier GET steps: strings up to "
+        "1024 UTF-8 bytes or signed 64-bit integers. Values stay in memory "
+        "and append as encoded query parameters without replacing existing "
+        "entries. Bind only data intended for the destination. Dynamic "
+        "destinations and credentials are unsupported. Stops on failure; accepts --timeout "
+        "and --max-response-size",
     )
     modes.add_argument(
         "--read-json",

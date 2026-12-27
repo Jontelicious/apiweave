@@ -1,0 +1,13 @@
+{
+  "schema": "apiweave-workflow-v2",
+  "steps": [
+    {"id": "users", "profile": "request-users.json"},
+    {
+      "id": "posts",
+      "profile": "request-posts.json",
+      "query_from": [
+        {"name": "userId", "step": "users", "pointer": "/0/id"}
+      ]
+    }
+  ]
+}

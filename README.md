@@ -2,11 +2,11 @@
 
 **API & Web Data Inspection Toolkit**
 
-APIWeave is a Python terminal toolkit for multi-step API demonstrations,
-individual requests to authorized HTTP and HTTPS endpoints, response inspection,
-and offline analysis of JSON, OpenAPI, HTML and website metadata.
+APIWeave is a general-purpose terminal toolkit for authorized HTTP and HTTPS
+requests, dependent API workflows, response inspection, and offline analysis
+of JSON, OpenAPI, HTML, and website metadata.
 
-**Latest release:** [v1.14.0 — Bounded Sequential Workflows](https://github.com/Jontelicious/apiweave/releases/tag/v1.14.0)
+**Latest release:** [v1.15.0 — Dependent API Workflows](https://github.com/Jontelicious/apiweave/releases/tag/v1.15.0)
 
 ![APIWeave terminal banner](docs/banner.png)
 
@@ -121,7 +121,8 @@ arguments, APIWeave processes only the first species.
   general-purpose request path, its protections, and its output controls.
 - Bounded sequential workflows with `--workflow`: run one to eight validated
   `apiweave-request-v1` profiles in declared order against one shared origin,
-  with fail-fast execution and a final step summary.
+  with optional V2 bindings from earlier JSON responses, fail-fast execution,
+  and a final step summary.
 - Response output control with `--url` and `--profile`: `--headers-only` for
   header-only display, and `--json-path`, `--depth` and `--max-items` for JSON
   display control, shared with offline JSON inspection.
@@ -180,12 +181,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.14.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.15.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.14.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.15.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -319,7 +320,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.14.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.15.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -426,7 +427,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.14.0                                   | o
+  o | APIWeave v1.15.0                                   | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -809,7 +810,8 @@ destinations.
 ### Workflow schema
 
 A workflow is strict UTF-8 JSON with exactly two top-level fields, `schema`
-and `steps`:
+and `steps`. Use `apiweave-workflow-v1` for fixed requests or
+`apiweave-workflow-v2` to optionally bind values from earlier JSON responses.
 
 ```json
 {
@@ -827,7 +829,8 @@ and `steps`:
 }
 ```
 
-Each entry in `steps` contains exactly two fields:
+Each V1 step contains exactly two fields. V2 requires the same fields and
+also accepts an optional `query_from` array:
 
 - `id` (required string): a terminal-safe step identifier of 1–64 ASCII
   letters, digits, dots, hyphens, or underscores, starting with a letter or
@@ -842,29 +845,89 @@ Unknown fields, wrong types, unknown schema identifiers, and malformed
 documents are rejected. The workflow file is limited to 128 KiB, must be a
 regular local file, and must contain between 1 and 8 steps.
 
+### Dependent requests (V2)
+
+[This example](examples/workflow-user-posts.json) requests users from
+[JSONPlaceholder](https://jsonplaceholder.typicode.com/), then filters posts
+by the first user's ID. Both requests use the same origin and need no credentials.
+Running the example contacts that public API.
+
+```bash
+python apiweave.py --workflow examples/workflow-user-posts.json
+```
+
+```json
+{
+  "schema": "apiweave-workflow-v2",
+  "steps": [
+    {"id": "users", "profile": "request-users.json"},
+    {
+      "id": "posts",
+      "profile": "request-posts.json",
+      "query_from": [
+        {"name": "userId", "step": "users", "pointer": "/0/id"}
+      ]
+    }
+  ]
+}
+```
+
+Each binding has exactly three fields:
+
+- `name`: a nonempty destination query parameter name, without `=`, control
+  characters, invalid Unicode, or a recognized credential-like name.
+- `step`: the ID of an earlier `GET` step. A `HEAD` step can receive query
+  parameters but cannot supply a value.
+- `pointer`: a JSON Pointer into the complete validated source response.
+  `""` selects the entire document if it is a supported scalar.
+
+A step can have up to eight bindings with distinct names. Values must be
+strings of at most 1024 UTF-8 bytes (including empty strings) or signed
+64-bit integers, sent as decimal strings. Booleans, floats, null, arrays,
+objects, invalid Unicode, and control or format characters are rejected.
+
+Bindings append URL-encoded query parameters in declaration order. They do
+not replace existing parameters, even when a name repeats in the profile.
+The profile's explicit parameters and bindings together allow at most
+32 entries. Any query already in the profile URL also counts toward the
+8 KiB encoded request-target limit.
+
 ### Validation, execution order, and fail-fast behaviour
 
 Before the first request is sent, the workflow document and every referenced
-profile are read and validated, and every request is fully prepared: profile
-URLs pass the established `--url` validation, profile headers pass the
-established `--header` validation, and all steps must target the same
+profile are read and validated. Profile URLs and static parameters pass the
+established `--url` validation, profile headers pass the established
+`--header` validation, and all steps must target the same
 canonical origin (scheme, hostname, and effective port; equivalent IPv6
 literal spellings compare as one address, and no DNS resolution is
-performed). Invalid, duplicated, or oversized step identifiers are reported
+performed). V2 also validates binding definitions, earlier-step references,
+pointer syntax, and the static contribution to query limits. Invalid,
+duplicated, or oversized step identifiers are reported
 by step number only and never echoed as terminal text. Any configuration
 failure exits `2` without network activity, including an invalid later step.
 
-Validated steps then execute in their declared order, exactly one request per
-step, without rereading any file. Each step prints the established request
-and inspection metadata plus a bounded structural JSON report when validated
-JSON is available; the banner is rendered once for the whole workflow.
+Validated steps run in declared order without rereading files. A step sends
+at most one request. V2 extracts required values after the source response
+is validated and rendered. Missing JSON, an unresolved pointer, or an
+unsupported value fails the source step with a binding error and exit `1`.
+The HTTP outcome and rendered output are preserved. Before sending a
+dependent request, V2 checks the complete encoded request target. If it
+exceeds 8 KiB, the destination step fails with exit `1` and sends no request.
+
+Each request prints the established request and inspection metadata plus a
+bounded structural JSON report when validated JSON is available. The banner
+is rendered once for the whole workflow.
 Execution stops at the first failure, and the final `WORKFLOW SUMMARY` line
 reports completed, failed, and unexecuted steps. A workflow with at least one
 failed or unexecuted step exits nonzero; only a fully completed workflow
-exits `0`. Step outcomes come from the structured execution result, never
-from parsing terminal output. A failed stdout write is reported as a
-presentation failure and still ends the run with a nonzero exit status. Once
-a diagnostic write to stderr fails, no later request is sent: the completed
+exits `0`. The workflow determines step outcomes from the structured HTTP
+result, applicable response validation, required value extraction and binding
+validation, final destination request-target validation, and completion of
+required presentation. It never parses terminal output. A source step can fail
+binding validation after a successful HTTP response. A destination step can
+fail request-target validation before it sends a request. A failed stdout
+write is a presentation failure and ends the run with a nonzero exit status.
+Once a diagnostic write to stderr fails, no later request is sent: the completed
 step keeps its outcome and the remaining steps are reported as unexecuted.
 
 ### Supported options and methods
@@ -881,9 +944,11 @@ request options; conflicts exit `2` before any network activity.
 A step succeeds when its HTTP status is 2xx, its bounded response ingestion
 completes, and any applicable response validation succeeds. Valid HTML,
 plain text, empty HTTP 200 responses, HTTP 204 responses, and an explicit
-JSON null are all successful outcomes; a zero-byte response labelled as JSON
-carries no JSON data, consistent with individual request behaviour. A step
-fails on a non-2xx status, a transport, timeout, or TLS failure, a body over
+JSON null are all successful HTTP outcomes; a zero-byte response labelled
+as JSON carries no JSON data, consistent with individual request behaviour.
+A V2 source step also needs every required binding to resolve to a supported
+value before the step completes. A step fails on a non-2xx status, a
+transport, timeout, or TLS failure, a body over
 the response-size limit, or a nonempty declared-JSON body that fails the
 established strict decoding and structural budgets. Structural JSON output
 appears when validated JSON is available; other successful responses report
@@ -892,20 +957,22 @@ unchanged: the first failing step ends the run.
 
 ### Security boundaries and limitations
 
-Workflows add sequencing only; every protection of the single-request modes
-applies unchanged, including URL and authority validation, reserved-header
-and credential-name rejection, TLS verification, redirect rejection, HTTP
-framing and content-encoding checks, response-size and chunk-metadata
-limits, JSON decoding budgets, and terminal-safe rendering. Deliberately
-unsupported: variable substitution, JSON Pointer extraction into later
-requests, response-driven decisions, environment-variable expansion,
-credential forwarding or persistence, retries, branching, parallel steps,
-nested workflows, globbing, remote profile loading, and snapshot
-persistence. Nothing observed in one step's response changes any later
-step, and response bodies or parsed documents are not retained across the
-workflow. Structured execution-result representations carry metadata and
-failure classifications only; raw response bodies, raw response headers, and
-parsed JSON documents are excluded from them.
+The protections of the single-request modes apply unchanged, including URL
+and authority validation, reserved-header and credential-name rejection,
+TLS verification, redirect rejection, HTTP framing and content-encoding
+checks, response limits, JSON decoding budgets, and terminal-safe rendering.
+V2 binds only query values. Scheme, hostname, port, path, method, headers,
+credentials, and body cannot change based on a response. Workflows do not
+support templating, branching, loops, retries, parallel steps, nested
+workflows, globbing, remote profile loading, or snapshots.
+
+Response bodies, parsed documents, and raw headers are not retained between
+steps. Only bounded scalars needed by later steps stay in memory, until the
+destination step consumes them or the invocation ends. APIWeave does not
+persist those values or include them or the complete dynamic request target
+in diagnostics or result representations. Responses and queries can contain
+sensitive data. Bind only data intended for the destination service, which
+may log query parameters. APIWeave cannot detect every secret.
 
 ## Manual demo requests
 
@@ -1646,7 +1713,7 @@ APIWeave is a single-command terminal application with six flat modules.
 `apiweave.VERSION` supplies the distribution and application version:
 
 - `apiweave.py` — CLI entry point: argument validation, the PokéAPI workflow,
-  bounded sequential `apiweave-workflow-v1` workflows, general-purpose and
+  bounded V1 and V2 workflows, general-purpose and
   demo requests, snapshot export, and terminal rendering.
 - `openapi_reader.py` — offline OpenAPI 3.x reader with bounded parsing,
   filtering, and terminal-safe report rendering.
@@ -1710,6 +1777,27 @@ across stages, and structured functions with `try`/`except` error handling
 APIWeave does not retrieve the original school API flag.
 
 ## Changelog
+
+### v1.15.0 — Dependent API Workflows
+
+- AW1330: add `apiweave-workflow-v2` while keeping V1 workflows compatible.
+  V2 `query_from` bindings use JSON Pointer to select values from earlier
+  `GET` responses. Supported values are strings up to 1024 UTF-8 bytes and
+  signed 64-bit integers. Bindings append URL-encoded parameters without
+  replacing existing entries.
+- Validate the complete static configuration before networking. Destinations
+  stay fixed and must share one normalized origin. Extract and validate
+  values at runtime, then check the final encoded request target before
+  sending. Workflows stop at the first failure and report completed, failed,
+  and unexecuted steps.
+- Keep intermediate values in memory only for the steps that need them.
+  Responses and query parameters may contain sensitive data. Bind only data
+  intended for the destination service, which may log queries.
+- AW1410: `--offset` sets the starting species and `--limit` caps how many
+  species the PokéAPI demonstration processes sequentially from that page.
+  Cache reuse and the default three-stage demonstration remain available.
+  `--export-json` keeps its single-species format and rejects `--limit`
+  values greater than one before networking.
 
 ### v1.14.0
 
@@ -1881,6 +1969,9 @@ APIWeave does not retrieve the original school API flag.
 
 ## Python compatibility
 
+- v1.15.0 declares Python 3.11.5 as the minimum. The release candidate passed
+  284 regression tests on CPython 3.14.11 and on CPython 3.12.15 in a separate
+  dependency environment. Python 3.11.5 was not runtime-tested.
 - AgentVM: v1.14.0 release-candidate verification on CPython 3.14.11 and
   CPython 3.12.15: 269 passing regression tests on each interpreter; Ruff
   lint, Ruff formatting, and `git diff --check` passed, and the AW1310 R4

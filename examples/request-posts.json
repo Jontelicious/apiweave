@@ -1,0 +1,7 @@
+{
+  "schema": "apiweave-request-v1",
+  "request": {
+    "method": "GET",
+    "url": "https://jsonplaceholder.typicode.com/posts"
+  }
+}
