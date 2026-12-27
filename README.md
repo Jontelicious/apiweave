@@ -10,9 +10,7 @@ APIWeave is a general-purpose terminal toolkit for authorized HTTP and HTTPS
 requests, dependent API workflows, bounded cursor and offset pagination, response
 inspection, and offline analysis of JSON, OpenAPI, HTML, and website metadata.
 
-**Release candidate:** v1.18.0 — Bounded Offset Pagination
-
-**Latest published release:** [v1.17.0 — OpenAPI-assisted Request Profiles](https://github.com/Jontelicious/apiweave/releases/tag/v1.17.0)
+**Latest release:** [v1.18.0 — Bounded Offset Pagination](https://github.com/Jontelicious/apiweave/releases/tag/v1.18.0)
 
 [Quick Start](#quick-start) · [Features](#features) · [Command reference](#usage) · [Workflows](#sequential-workflows) · [Releases](https://github.com/Jontelicious/apiweave/releases)
 
@@ -1197,12 +1195,27 @@ profile as `request-parliament-constituencies.json`:
 }
 ```
 
-Copy the offset definition above beside the profile, change `profile` to
-`request-parliament-constituencies.json`, and set `page_size` to `20`. Run
-`apiweave --paginate FILE` with the copied definition. The specification
-describes `items` and `totalResults` but does not guarantee all of APIWeave's
-strict count, total consistency, and termination requirements. Live Parliament
-offset pagination has not been verified.
+Copy the offset definition above beside the profile and change `profile` to
+`request-parliament-constituencies.json`. Keep `skip` and `take` as the pagination
+parameters and `/items` and `/totalResults` as the response pointers. Run
+`apiweave --paginate FILE` with the copied definition.
+
+On December 27, 2026, the AW1810 practical evaluation installed the verified
+v1.18.0 wheel with `pipx` on Fedora using Python 3.15.3. It successfully generated
+the request profile offline from the official OpenAPI 3.0.4 specification and
+tested offset pagination with `searchText=London`:
+
+| Page size | Maximum pages | Observed pages | Stop reason |
+| --- | --- | --- | --- |
+| 2 | 3 | One page with two entries | `end of collection` |
+| 1 | 3 | Two pages with one entry each | `end of collection` |
+| 1 | 1 | One page with one entry | `page limit reached` |
+
+All four requests returned HTTP 200 with `Content-Type: application/json`.
+No pages failed. These results verify interoperability for this operation and
+search. They do not establish compatibility with other Parliament endpoints or
+offset APIs. The specification does not guarantee APIWeave's exact count,
+stable total, or termination requirements.
 
 ## Manual demo requests
 
