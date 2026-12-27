@@ -1,2 +1,3 @@
 include docs/banner.png
 include examples/*.html examples/*.json examples/*.txt examples/*.xml
+include examples/pagination_fixture.py

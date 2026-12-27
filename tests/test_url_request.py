@@ -34,10 +34,13 @@ class FixtureHandler(BaseHTTPRequestHandler):
         target = urlsplit(self.path)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.server.requests.append((self.command, target, self.headers, body))
-        if target.path in self.server.raw_responses:
+        raw_response = self.server.raw_responses.get(
+            self.path, self.server.raw_responses.get(target.path)
+        )
+        if raw_response is not None:
             self.close_connection = True
             with suppress(BrokenPipeError, ConnectionResetError):
-                self.wfile.write(self.server.raw_responses[target.path])
+                self.wfile.write(raw_response)
             return
         payload = b'{"value":"fixture-body-value"}'
         status, content_type, headers = 200, "application/json", {}

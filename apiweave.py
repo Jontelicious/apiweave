@@ -27,7 +27,7 @@ from io import BufferedReader, StringIO
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from unicodedata import category
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import requests
 from urllib3.exceptions import ReadTimeoutError
@@ -208,7 +208,7 @@ SENSITIVE_RESPONSE_HEADERS = {
     "www-authenticate",
 }
 
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -257,7 +257,7 @@ def render_banner(stream):
 
 
 class ResponseError(ValueError):
-    """The API response could not be used by the workflow."""
+    """The API response could not be used by the request mode."""
 
 
 # CPython's http.client reads status lines, headers, chunk sizes, and trailers
@@ -1996,6 +1996,19 @@ def run_url_request(
     return 0 if result.successful and diagnostics_ok else 1
 
 
+def request_limits(parser, args):
+    """Validate the socket timeout and response body limit."""
+    timeout = args.get("timeout", (REQUEST_TIMEOUT,))[0]
+    if not 0.1 <= timeout <= 60:
+        parser.usage_error("--timeout must be between 0.1 and 60 seconds")
+    max_response_mib = args.get("max_response_size", (DEFAULT_MAX_RESPONSE_MIB,))[0]
+    if not 1 <= max_response_mib <= MAX_RESPONSE_MIB:
+        parser.usage_error(
+            f"--max-response-size must be between 1 and {MAX_RESPONSE_MIB} MiB"
+        )
+    return timeout, max_response_mib
+
+
 def request_display_limits(parser, args):
     """Validate depth and item limits after checking for repeated options."""
     depth = args.get("depth", (None,))[0]
@@ -2060,14 +2073,7 @@ def validate_shared_request_options(parser, args, mode_option, extra_singles, me
                 parser.usage_error(
                     f"--save-response cannot be combined with --{name.replace('_', '-')}"
                 )
-    timeout = args.get("timeout", (REQUEST_TIMEOUT,))[0]
-    if not 0.1 <= timeout <= 60:
-        parser.usage_error("--timeout must be between 0.1 and 60 seconds")
-    max_response_mib = args.get("max_response_size", (DEFAULT_MAX_RESPONSE_MIB,))[0]
-    if not 1 <= max_response_mib <= MAX_RESPONSE_MIB:
-        parser.usage_error(
-            f"--max-response-size must be between 1 and {MAX_RESPONSE_MIB} MiB"
-        )
+    timeout, max_response_mib = request_limits(parser, args)
     json_path = None
     if args.get("json_path"):
         try:
@@ -2249,7 +2255,7 @@ WORKFLOW_SCHEMA_V2 = "apiweave-workflow-v2"
 WORKFLOW_MAX_BYTES = 128 * 1024
 WORKFLOW_MAX_STEPS = 8
 WORKFLOW_MAX_BINDINGS = 8
-WORKFLOW_MAX_VALUE_BYTES = 1024
+MAX_BOUND_VALUE_BYTES = 1024
 WORKFLOW_FIELDS = {"schema", "steps"}
 WORKFLOW_STEP_FIELDS = {"id", "profile"}
 # Terminal-safe step identifiers, printed verbatim in reports: ASCII letters,
@@ -2299,6 +2305,15 @@ def workflow_origin(target):
     )
 
 
+def valid_bound_query_name(name):
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and "=" not in name
+        and not any(category(char) in {"Cc", "Cf", "Cs"} for char in name)
+    )
+
+
 def parse_workflow_bindings(query_from, earlier_steps):
     """Check all binding definitions without using any response data."""
     if not isinstance(query_from, list) or len(query_from) > WORKFLOW_MAX_BINDINGS:
@@ -2315,12 +2330,7 @@ def parse_workflow_bindings(query_from, earlier_steps):
                 f"{label} must contain exactly name, step, and pointer."
             )
         name, source, pointer = binding["name"], binding["step"], binding["pointer"]
-        if (
-            not isinstance(name, str)
-            or not name
-            or "=" in name
-            or any(category(char) in {"Cc", "Cf", "Cs"} for char in name)
-        ):
+        if not valid_bound_query_name(name):
             raise WorkflowError(
                 f"{label} requires a valid nonempty query parameter name."
             )
@@ -2505,27 +2515,31 @@ def workflow_query_value(result, pointer):
     """Select one bounded scalar without exposing response content in errors."""
     if not result.has_json:
         raise WorkflowError("Source response has no validated JSON.")
-    value = resolve_pointer(result.data, pointer)
+    return bound_query_value(resolve_pointer(result.data, pointer))
+
+
+def bound_query_value(value):
+    """Convert a supported JSON scalar to a bounded query string."""
     if type(value) is int:
         if not -(2**63) <= value < 2**63:
-            raise WorkflowError("Selected integer is outside the signed 64-bit range.")
+            raise ResponseError("Selected integer is outside the signed 64-bit range.")
         return str(value)
     if not isinstance(value, str):
-        raise WorkflowError(
+        raise ResponseError(
             "Selected value must be a string or a signed 64-bit integer."
         )
     try:
         if (
-            len(value) > WORKFLOW_MAX_VALUE_BYTES
-            or len(value.encode("utf-8")) > WORKFLOW_MAX_VALUE_BYTES
+            len(value) > MAX_BOUND_VALUE_BYTES
+            or len(value.encode("utf-8")) > MAX_BOUND_VALUE_BYTES
         ):
-            raise WorkflowError(
-                f"Selected string exceeds {WORKFLOW_MAX_VALUE_BYTES} UTF-8 bytes."
+            raise ResponseError(
+                f"Selected string exceeds {MAX_BOUND_VALUE_BYTES} UTF-8 bytes."
             )
     except UnicodeEncodeError:
-        raise WorkflowError("Selected string contains invalid Unicode.") from None
+        raise ResponseError("Selected string contains invalid Unicode.") from None
     if any(category(char) in {"Cc", "Cf"} for char in value):
-        raise WorkflowError("Selected string contains a prohibited control character.")
+        raise ResponseError("Selected string contains a prohibited control character.")
     return value
 
 
@@ -2623,7 +2637,7 @@ def run_workflow_step(
                 result, pointer
             )
             resolved[destination] = resolved.get(destination, 0) + 1
-    except (WorkflowError, SnapshotError) as error:
+    except (WorkflowError, SnapshotError, ResponseError) as error:
         return f"Workflow binding failed: {error}", False, diag.ok
     # Report only after all bindings required from this source have succeeded.
     for destination, count in resolved.items():
@@ -2653,14 +2667,7 @@ def run_workflow_mode(parser, args):
         parser.usage_error("Specify --timeout and --max-response-size only once")
     if len(args.get("depth", ())) > 1 or len(args.get("max_items", ())) > 1:
         parser.usage_error("Specify --depth and --max-items only once")
-    timeout = args.get("timeout", (REQUEST_TIMEOUT,))[0]
-    if not 0.1 <= timeout <= 60:
-        parser.usage_error("--timeout must be between 0.1 and 60 seconds")
-    max_response_mib = args.get("max_response_size", (DEFAULT_MAX_RESPONSE_MIB,))[0]
-    if not 1 <= max_response_mib <= MAX_RESPONSE_MIB:
-        parser.usage_error(
-            f"--max-response-size must be between 1 and {MAX_RESPONSE_MIB} MiB"
-        )
+    timeout, max_response_mib = request_limits(parser, args)
     depth, max_items = request_display_limits(parser, args)
     try:
         steps, extractions = parse_workflow(args["workflow"][0])
@@ -2722,11 +2729,245 @@ def run_workflow_mode(parser, args):
     return 0 if failed == 0 and diag.ok else 1
 
 
+PAGINATION_FIELDS = {"schema", "profile", "cursor_param", "cursor_pointer", "max_pages"}
+PAGINATION_MAX_BYTES = 128 * 1024
+PAGINATION_MAX_PAGES = 8
+
+
+class PaginationError(ValueError):
+    """A pagination definition or page is invalid."""
+
+
+@dataclass(frozen=True, repr=False)
+class Pagination:
+    """The validated fixed request and cursor configuration."""
+
+    max_pages: int
+    target: object
+    request_path: str
+    headers: dict
+    cursor_param: str
+    cursor_pointer: tuple[str, ...]
+
+
+def parse_pagination(path):
+    """Validate the entire definition and profile before allowing any request."""
+    try:
+        data = read_local_bytes(path, PAGINATION_MAX_BYTES, PaginationError)
+    except PaginationError:
+        raise
+    except (OSError, ValueError):
+        raise PaginationError("Could not read the pagination file.") from None
+    if len(data) > PAGINATION_MAX_BYTES:
+        raise PaginationError("Pagination file exceeds the 128 KiB size limit.")
+    try:
+        document = decode_json(data)
+        check_depth(document)
+    except (ValueError, RecursionError):
+        raise PaginationError(
+            "Pagination file must contain valid, bounded UTF-8 JSON."
+        ) from None
+
+    if not isinstance(document, dict) or set(document) != PAGINATION_FIELDS:
+        raise PaginationError(
+            "Pagination requires exactly schema, profile, cursor_param, cursor_pointer, and max_pages."
+        )
+    if document["schema"] != "apiweave-pagination-v1":
+        raise PaginationError("Expected an apiweave-pagination-v1 schema.")
+    max_pages = document["max_pages"]
+    if type(max_pages) is not int or not 1 <= max_pages <= PAGINATION_MAX_PAGES:
+        raise PaginationError(
+            f"max_pages must be an integer between 1 and {PAGINATION_MAX_PAGES}."
+        )
+    reference = document["profile"]
+    if not isinstance(reference, str) or not reference or "\0" in reference:
+        raise PaginationError("Pagination requires a profile file path.")
+    cursor_param = document["cursor_param"]
+    if not valid_bound_query_name(cursor_param):
+        raise PaginationError(
+            "cursor_param must be a valid nonempty query parameter name."
+        )
+    if credential_header_name(cursor_param):
+        raise PaginationError("cursor_param uses a credential-like name.")
+    pointer = document["cursor_pointer"]
+    if not isinstance(pointer, str) or any(category(char) == "Cs" for char in pointer):
+        raise PaginationError(
+            "cursor_pointer must be a valid Unicode JSON Pointer string."
+        )
+    try:
+        cursor_pointer = parse_pointer(pointer)
+        profile = parse_request_profile(
+            Path(path).parent / reference, url_methods=("GET",), json_body_methods=()
+        )
+        target, request_path = url_request_target(
+            profile.url,
+            [f"{name}={value}" for name, value in profile.params],
+            url_option="Pagination profile URL",
+            param_option="Pagination profile parameter",
+        )
+        headers = url_request_headers(
+            target.scheme,
+            [f"{name}:{value}" for name, value in profile.headers],
+            (),
+            literal_option="Pagination profile header",
+        )
+        if len(profile.params) >= MAX_URL_FIELDS:
+            raise PaginationError(
+                f"Reserve one of the {MAX_URL_FIELDS} explicit query entries for the cursor."
+            )
+        # Some servers also treat a literal semicolon as a separator. Check both
+        # readings without changing how the static query goes on the wire.
+        inline = parse_qsl(target.query, keep_blank_values=True)
+        if ";" in target.query:
+            inline.extend(
+                parse_qsl(target.query.replace(";", "&"), keep_blank_values=True)
+            )
+        if any(name == cursor_param for name, _ in (*profile.params, *inline)):
+            raise PaginationError(
+                "The cursor parameter already exists in the profile query."
+            )
+        append_request_query(request_path, [(cursor_param, "")])
+    except ValueError as error:
+        raise PaginationError(str(error)) from None
+    return Pagination(
+        max_pages, target, request_path, headers, cursor_param, cursor_pointer
+    )
+
+
+def next_pagination_target(pagination, document, seen):
+    """Return a checked continuation target, or None for end of collection."""
+    cursor = resolve_pointer(document, pagination.cursor_pointer)
+    if cursor is None or cursor == "":
+        return None
+    path = append_request_query(
+        pagination.request_path, [(pagination.cursor_param, bound_query_value(cursor))]
+    )
+    # The cursor pair is last and the encoder escapes any '=' in its value.
+    encoded_cursor = path.rpartition("=")[2]
+    if encoded_cursor in seen:
+        raise PaginationError("Repeated continuation cursor.")
+    seen.add(encoded_cursor)
+    return path
+
+
+def run_pagination(pagination, *, timeout, max_response_bytes, depth, max_items):
+    """Render one fully validated page at a time and keep only cursor state."""
+    try:
+        print(render_banner(sys.stderr), end="\n\n", file=sys.stderr)
+    except OSError:
+        return 1
+    diag = Diagnostics()
+    completed = failed = 0
+    stop = "diagnostic failure"
+    seen = set()
+    request_path = pagination.request_path
+    for page in range(1, pagination.max_pages + 1):
+        if not diag.write(
+            "[PAGE]", f"{page}/{pagination.max_pages}", LAVENDER
+        ) or not diag.write(
+            "[REQUEST]",
+            f"GET {pagination.target.scheme}://{pagination.target.netloc}",
+            LAVENDER,
+        ):
+            failed = 1
+            break
+        result = execute_http_request(
+            pagination.target,
+            request_path,
+            method="GET",
+            headers=pagination.headers,
+            body=None,
+            timeout=timeout,
+            ca_bundle=None,
+            max_response_bytes=max_response_bytes,
+        )
+        if result.metadata is not None:
+            diag.inspection(result.metadata)
+        if result.successful:
+            result = ingest_response_body(result)
+        if result.failure is not None or not result.successful:
+            stop = (
+                "validation failure"
+                if result.failure_kind == "validation"
+                else "HTTP failure"
+            )
+            message = result.failure or http_status_note(result.metadata.status)
+        else:
+            try:
+                if not result.has_json:
+                    raise PaginationError("Page response has no validated JSON.")
+                display_url_body(
+                    result.body,
+                    result.metadata.media_type,
+                    False,
+                    depth=depth,
+                    max_items=max_items,
+                    document=result.data,
+                )
+                request_path = next_pagination_target(pagination, result.data, seen)
+            except OSError as error:
+                stop, message = "presentation failure", output_failure_message(error)
+            except ValueError as error:
+                stop, message = "validation failure", str(error)
+            else:
+                message = None
+        del result
+        if message is not None:
+            failed = 1
+            diag.write("[ERROR]", f"Page {page} failed: {message}", RED)
+            break
+        completed += 1
+        if not diag.write("[ OK ]", f"Page {page} completed", GREEN):
+            break
+        if request_path is None:
+            stop = "end of collection"
+            break
+        if page == pagination.max_pages:
+            stop = "page limit reached"
+            break
+        if not diag.write("[NEXT]", "Continuation available"):
+            break
+
+    heading = colour_text("PAGINATION SUMMARY", LAVENDER, sys.stdout)
+    try:
+        print(
+            f"{heading} | {completed} {plural(completed, 'page')} completed | "
+            f"{failed} failed | stop: {stop}"
+        )
+    except OSError as error:
+        diag.write("[ERROR]", output_failure_message(error), RED)
+        return 1
+    return 0 if failed == 0 and diag.ok else 1
+
+
+def run_pagination_mode(parser, args):
+    options = {"timeout", "max_response_size", "depth", "max_items"}
+    if args.keys() - options - {"paginate"}:
+        parser.usage_error(
+            "--paginate accepts only --timeout, --max-response-size, --depth, and --max-items"
+        )
+    if any(len(args.get(name, ())) > 1 for name in options | {"paginate"}):
+        parser.usage_error("Specify --paginate and each pagination option only once")
+    timeout, max_response_mib = request_limits(parser, args)
+    depth, max_items = request_display_limits(parser, args)
+    try:
+        pagination = parse_pagination(args["paginate"][0])
+    except PaginationError as error:
+        parser.usage_error(str(error))
+    return run_pagination(
+        pagination,
+        timeout=timeout,
+        max_response_bytes=max_response_mib * MIB,
+        depth=depth,
+        max_items=max_items,
+    )
+
+
 def main(argv=None):
     metadata_types = ", ".join(METADATA_PARSERS)
     parser = BannerParser(
         description="Inspect local JSON, HTML, website metadata, OpenAPI, or response "
-        "snapshots, send an HTTP request, or follow the PokéAPI chain.",
+        "snapshots, send HTTP requests, or follow the PokéAPI chain.",
         epilog=(
             "Examples:\n"
             "  apiweave --read-json examples/document.json --json-path /data/0\n"
@@ -2737,6 +2978,7 @@ def main(argv=None):
             "  apiweave --profile examples/request-pikachu.json\n"
             "  apiweave --workflow examples/workflow-pokemon.json\n"
             "  apiweave --workflow examples/workflow-user-posts.json --depth 1 --max-items 3\n"
+            "  apiweave --paginate examples/pagination-items.json  # local fixture\n"
             "  apiweave --limit 2  # Network-active PokéAPI workflow\n"
             "From the checkout, use python apiweave.py in place of apiweave."
         ),
@@ -2835,6 +3077,17 @@ def main(argv=None):
         "to each JSON response without affecting bindings",
     )
     modes.add_argument(
+        "--paginate",
+        type=file_path,
+        action="append",
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Inspect up to eight JSON pages from a fixed GET profile using "
+        "an apiweave-pagination-v1 definition and a JSON Pointer cursor. "
+        "Null or empty cursor ends the collection. Accepts --timeout, "
+        "--max-response-size, --depth, and --max-items",
+    )
+    modes.add_argument(
         "--read-json",
         action="append",
         type=file_path,
@@ -2919,7 +3172,7 @@ def main(argv=None):
         metavar="N",
         default=argparse.SUPPRESS,
         help="Structural display depth, 0-10; selected root is 0 (default: 2; "
-        "requires --read-json, --read-response, --url, --profile, or --workflow)",
+        "requires --read-json, --read-response, --url, --profile, --workflow, or --paginate)",
     )
     json_group.add_argument(
         "--max-items",
@@ -2929,7 +3182,7 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help=f"Array entries shown per array, 1-{MAX_DISPLAY_ITEMS} "
         f"(default: {DEFAULT_MAX_ITEMS}; requires --url, --profile, "
-        "--read-json, --read-response, or --workflow)",
+        "--read-json, --read-response, --workflow, or --paginate)",
     )
     html_group = parser.add_argument_group("HTML extraction and export")
     html_group.add_argument(
@@ -2998,6 +3251,14 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Add a query parameter with --url or --request postman-echo (repeatable)",
     )
+    # Keep the established --param prefix that --paginate would make ambiguous.
+    request_group.add_argument(
+        "--pa",
+        dest="param",
+        action="append",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
     request_group.add_argument(
         "--json",
         action="append",
@@ -3041,7 +3302,7 @@ def main(argv=None):
     )
     url_group = parser.add_argument_group(
         "General-purpose request options",
-        "Requires --url, --profile, or --workflow. With --workflow, only "
+        "Requires --url, --profile, --workflow, or --paginate. With --workflow or --paginate, only "
         "--timeout and --max-response-size are shared; every other option in "
         "this group remains unsupported there. --method, --header, and "
         "--json-file apply only to --url. With --url, also accepts the shared "
@@ -3050,7 +3311,7 @@ def main(argv=None):
         "with exactly one valid JSON Content-Type field and a nonempty JSON "
         "body of at most 64 KiB; --show-body, --show-headers, --depth, and "
         "--max-items remain usable. --timeout and --max-response-size also "
-        "apply per step to --workflow.",
+        "apply per workflow step or page.",
     )
     url_group.add_argument(
         "--method",
@@ -3086,7 +3347,8 @@ def main(argv=None):
         type=float,
         metavar="SECONDS",
         default=argparse.SUPPRESS,
-        help="Socket-operation timeout, 0.1-60 seconds (default: 10; not a total deadline; once, with --url, --profile, or --workflow)",
+        help="Socket-operation timeout, 0.1-60 seconds (default: 10; not a total deadline; "
+        "once, with --url, --profile, --workflow, or --paginate)",
     )
     url_group.add_argument(
         "--ca-bundle",
@@ -3101,7 +3363,8 @@ def main(argv=None):
         type=int,
         metavar="N",
         default=argparse.SUPPRESS,
-        help=f"Response body limit in MiB, 1-{MAX_RESPONSE_MIB} (default: {DEFAULT_MAX_RESPONSE_MIB}; once, with --url, --profile, or --workflow)",
+        help=f"Response body limit in MiB, 1-{MAX_RESPONSE_MIB} (default: {DEFAULT_MAX_RESPONSE_MIB}; "
+        "once, with --url, --profile, --workflow, or --paginate)",
     )
     # Keep the established --max-response-size prefixes that --max-items
     # would otherwise make ambiguous.
@@ -3192,6 +3455,8 @@ def main(argv=None):
         return run_profile_mode(parser, args)
     if "workflow" in args:
         return run_workflow_mode(parser, args)
+    if "paginate" in args:
+        return run_pagination_mode(parser, args)
     if URL_ONLY_OPTIONS & args.keys():
         parser.usage_error("General-purpose request options require --url or --profile")
     metadata = args.get("metadata")
@@ -3298,7 +3563,7 @@ def main(argv=None):
     # Pointer selection and display limits have different eligibility contracts.
     if depths and not (read_json or read_response):
         parser.usage_error(
-            "--depth requires --read-json, --read-response, --url, --profile, or --workflow"
+            "--depth requires --read-json, --read-response, --url, --profile, --workflow, or --paginate"
         )
     if json_paths and not (read_json or read_response or compare_json):
         parser.usage_error(
@@ -3306,7 +3571,7 @@ def main(argv=None):
         )
     if max_items_values and not (read_json or read_response):
         parser.usage_error(
-            "--max-items requires --url, --profile, --read-json, --read-response, or --workflow"
+            "--max-items requires --url, --profile, --read-json, --read-response, --workflow, or --paginate"
         )
     if len(json_paths) > 1 or len(depths) > 1 or len(max_items_values) > 1:
         parser.usage_error("Specify each JSON navigation option only once")

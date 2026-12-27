@@ -1,0 +1,7 @@
+{
+  "schema": "apiweave-pagination-v1",
+  "profile": "request-items.json",
+  "cursor_param": "cursor",
+  "cursor_pointer": "/next_cursor",
+  "max_pages": 5
+}

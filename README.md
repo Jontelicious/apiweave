@@ -3,10 +3,10 @@
 **API & Web Data Inspection Toolkit**
 
 APIWeave is a general-purpose terminal toolkit for authorized HTTP and HTTPS
-requests, dependent API workflows, response inspection, and offline analysis
-of JSON, OpenAPI, HTML, and website metadata.
+requests, dependent API workflows, bounded cursor pagination, response
+inspection, and offline analysis of JSON, OpenAPI, HTML, and website metadata.
 
-**Latest release:** [v1.15.0 — Dependent API Workflows](https://github.com/Jontelicious/apiweave/releases/tag/v1.15.0)
+**v1.16.0 — Bounded API Pagination** · [GitHub releases](https://github.com/Jontelicious/apiweave/releases)
 
 ![APIWeave terminal banner](docs/banner.png)
 
@@ -97,6 +97,7 @@ arguments, APIWeave processes only the first species.
 - [General-purpose HTTP requests](#general-purpose-http-requests)
 - [Request profiles](#request-profiles)
 - [Sequential workflows](#sequential-workflows)
+- [Cursor pagination](#cursor-pagination)
 - [Manual demo requests and snapshots](#manual-demo-requests)
 - [Offline JSON inspection and navigation](#offline-json-inspection-and-navigation)
 - [Offline JSON comparison](#offline-json-comparison)
@@ -123,6 +124,8 @@ arguments, APIWeave processes only the first species.
   `apiweave-request-v1` profiles in declared order against one shared origin,
   with optional V2 bindings from earlier JSON responses, structural display
   limits, fail-fast execution, and a final step summary.
+- Bounded cursor pagination with `--paginate`: inspect up to eight JSON pages
+  from a fixed GET profile using a documented continuation cursor.
 - Response output control with `--url` and `--profile`: `--headers-only` for
   header-only display, and `--json-path`, `--depth` and `--max-items` for JSON
   display control, shared with offline JSON inspection.
@@ -181,20 +184,22 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.15.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.16.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.15.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.16.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
 
 The installed command can be run from any working directory. Relative input and
 output paths are interpreted relative to that directory, not the checkout.
-The example files in this README live in the checkout, not in the installed
-wheel. Run the examples there or copy the example files to your working directory.
+The checkout and source distribution contain the example files. Installing
+either distribution gives you the command and application modules, without
+the examples. Run the examples from the checkout or unpacked source
+distribution, or copy the required files to your working directory.
 
 ### Upgrade or remove
 
@@ -272,8 +277,11 @@ python apiweave.py --help
   requests](#general-purpose-http-requests) for its options.
 - `--profile FILE`: execute exactly one request from a local JSON request
   profile. See [Request profiles](#request-profiles) for the schema and rules.
-- `--max-response-size N`: set the `--url` or `--profile` response body limit
-  to an integer from 1 through 16 MiB. Defaults to 1 MiB. Specify at most once.
+- `--paginate FILE`: inspect successive JSON pages using a local
+  [pagination definition](#cursor-pagination) and a GET profile.
+- `--max-response-size N`: set the response body limit for `--url`, `--profile`,
+  each workflow step, or each pagination page. Range: 1–16 MiB, default 1 MiB.
+  Specify at most once.
 - `--param KEY=VALUE`: repeat to add query parameters with `--url` or `--request postman-echo`.
 - `--json VALUE`: send inline JSON with `--url`. `--request postman-echo-post`
   requires one JSON object and does not accept `--param`.
@@ -290,14 +298,13 @@ python apiweave.py --help
   `--compare-json`, `--url`, or `--profile`.
   An explicitly supplied empty pointer (`--json-path ''`) selects the root.
 - `--depth N`: limit structural display nesting to `0–10`, default `2`.
-  Requires `--read-json`, `--read-response`, `--url`, `--profile`, or `--workflow`. The
-  selected root is depth `0`. Affects structural rendering only; cannot be
-  combined with `--show-body`.
+  Requires `--read-json`, `--read-response`, `--url`, `--profile`, `--workflow`,
+  or `--paginate`. The selected root is depth `0`. Affects structural rendering
+  only; cannot be combined with `--show-body`.
 - `--max-items N`: limit array entries shown per array, `1–1000`, default `10`.
-  Requires `--url`, `--profile`, `--read-json`, `--read-response`, or `--workflow`. Affects
-  structural rendering only; cannot be combined with `--show-body`. Neither
-  `--depth` nor `--max-items` rejects non-JSON responses; only JSON Pointer
-  navigation requires a JSON response.
+  Requires `--url`, `--profile`, `--read-json`, `--read-response`, `--workflow`,
+  or `--paginate`. Affects structural rendering only; cannot be combined
+  with `--show-body`. The selected mode determines whether JSON is required.
 - `--headers-only`: with `--url` or `--profile`, display only response
   metadata and final-response headers. Suppresses body and JSON display;
   cannot be combined with `--show-body`, `--show-headers`, `--json-path`,
@@ -320,12 +327,12 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.15.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.16.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
 The no-argument PokéAPI workflow can send network requests. Explicit modes
-(`--url`, `--profile`, `--workflow`, `--request`, `--openapi`, `--html`,
+(`--url`, `--profile`, `--workflow`, `--paginate`, `--request`, `--openapi`, `--html`,
 `--metadata`, `--read-json`, `--read-response`, `--compare-responses`, and
 `--compare-json`) are mutually
 exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
@@ -427,7 +434,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.15.0                                   | o
+  o | APIWeave v1.16.0                                   | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -587,8 +594,8 @@ the trailer section. The client accepts spaces and horizontal tabs around
 
 `--url` accepts up to 1 MiB (1,048,576 bytes) of response body by default. Use
 `--max-response-size N` once to select an integer limit from 1 through 16 MiB.
-This option works with `--url` and `--profile`. Invalid use exits `2` before
-networking.
+This option works with `--url`, `--profile`, `--workflow`, and `--paginate`.
+Invalid use exits `2` before networking.
 A body over the selected limit exits `1` with `Response body exceeds the N MiB
 limit.` and no body output. A valid oversized `Content-Length` is rejected
 before the body read. Chunk framing metadata has a separate 64 KiB limit.
@@ -997,6 +1004,95 @@ in diagnostics or result representations. Responses and queries can contain
 sensitive data. Bind only data intended for the destination service, which
 may log query parameters. APIWeave cannot detect every secret.
 
+## Cursor pagination
+
+Use `--paginate FILE` with a documented cursor convention on an authorized
+HTTP or HTTPS endpoint. The strict JSON definition requires exactly five
+fields and is limited to 128 KiB:
+
+```json
+{
+  "schema": "apiweave-pagination-v1",
+  "profile": "request-items.json",
+  "cursor_param": "cursor",
+  "cursor_pointer": "/next_cursor",
+  "max_pages": 5
+}
+```
+
+`profile` names a local `apiweave-request-v1` GET profile. Relative paths
+resolve against the pagination definition's directory. Both files are
+validated before the first request. Set `max_pages` to an integer from
+1 to 8. `cursor_param` must be a nonempty query parameter name without `=`,
+control or format characters, invalid Unicode, or a recognized credential-like
+name. It must not match any static parameter name, including names decoded
+from the profile URL query. The collision check is case-sensitive and checks
+both `&` and `;` as URL query separators. The cursor reserves one of the 32
+explicit query entries. The encoded request target remains limited to 8 KiB.
+
+The first request uses only the profile's static parameters. On each page,
+APIWeave validates the complete JSON response, renders its structure, and
+resolves `cursor_pointer` against the complete document. The empty pointer
+selects the root. A cursor can be a string up to 1024 UTF-8 bytes or a signed
+64-bit integer. Invalid Unicode, control or format characters, unsupported types,
+missing JSON, and unresolved pointers fail the page.
+
+`null` and `""` explicitly end the collection. Otherwise each continuation
+appends one encoded cursor to the original static target, preserving static
+order and repeats. The method, origin, path, headers, and body cannot change.
+APIWeave rejects repeated encoded cursors. It does not interpret next-page
+URLs, redirects, `Link` or other continuation headers, page numbers, offsets,
+or cursors that must be sent in a header or body.
+
+The final allowed page still validates its cursor. `PAGINATION SUMMARY`
+reports completed and failed pages when stdout is writable. A page counts
+as complete after rendering and cursor validation. Both `end of collection`
+and `page limit reached` exit `0`; reaching the limit does not confirm that
+the collection is complete. Runs stop on the first failure with exit `1`,
+preserving earlier output. Invalid arguments or configuration exit `2` before
+networking. Page and continuation diagnostics omit cursor values and request paths.
+A failed diagnostic blocks subsequent requests without changing the outcome
+of a completed page.
+
+Each optional control can appear once: `--timeout` (0.1–60 seconds per socket
+operation, default 10), `--max-response-size` (1–16 MiB per page, default 1),
+`--depth` (0–10, default 2), and `--max-items` (1–1000 per array, default 10).
+Display limits apply to every page without affecting validation or cursor
+extraction. The timeout does not bound DNS resolution or total elapsed time.
+Pagination accepts no other options, including request overrides, CLI
+credential headers, custom CA bundles, JSON Pointer display selection, raw
+body or header display, snapshots, and exports.
+
+APIWeave inspects pages individually and keeps only bounded cursor state
+between requests. It does not store cursors or aggregate the collection.
+Cursors can contain sensitive data. Use only cursor data intended for the
+configured service, which may log query parameters.
+
+### Local demonstration
+
+Use the checkout or unpack `apiweave-1.16.0.tar.gz` and change into its
+`apiweave-1.16.0` directory. Install APIWeave in a virtual environment as in
+[Quick Start](#quick-start). If you already installed the wheel, use its
+`apiweave` command with the unpacked example files.
+
+From that source directory, start the synthetic API in one terminal:
+
+```bash
+python examples/pagination_fixture.py
+```
+
+In another terminal, run:
+
+```bash
+apiweave --paginate examples/pagination-items.json --depth 1 --max-items 1
+```
+
+The fixture listens on `127.0.0.1:8765` and serves two pages. The summary
+reports two pages completed and `end of collection`. Set `max_pages` to `1`
+in a copy of the definition beside the profile to see `page limit reached`.
+Run the same command with the copied definition to see one page completed.
+Stop the fixture with Ctrl+C.
+
 ## Manual demo requests
 
 Select one operation per invocation:
@@ -1383,7 +1479,7 @@ request is made. These bounds are not comprehensive CPU or memory guarantees.
 Each option may appear once. `--json-path` requires `--read-json`,
 `--read-response`, `--compare-json`, `--url`, or `--profile`. Both `--depth`
 and `--max-items` require `--read-json`, `--read-response`, `--url`,
-`--profile`, or `--workflow`. Invalid combinations, malformed
+`--profile`, `--workflow`, or `--paginate`. Invalid combinations, malformed
 pointer syntax, invalid depth and invalid item counts exit `2` before input
 is read. Invalid documents or unresolved pointers exit `1` without partial
 stdout. Successful inspections, including depth-limited, item-limited or
@@ -1734,7 +1830,7 @@ APIWeave is a single-command terminal application with six flat modules.
 `apiweave.VERSION` supplies the distribution and application version:
 
 - `apiweave.py` — CLI entry point: argument validation, the PokéAPI workflow,
-  bounded V1 and V2 workflows, general-purpose and
+  bounded V1 and V2 workflows, cursor pagination, general-purpose and
   demo requests, snapshot export, and terminal rendering.
 - `openapi_reader.py` — offline OpenAPI 3.x reader with bounded parsing,
   filtering, and terminal-safe report rendering.
@@ -1798,6 +1894,18 @@ across stages, and structured functions with `try`/`except` error handling
 APIWeave does not retrieve the original school API flag.
 
 ## Changelog
+
+### v1.16.0 — Bounded API Pagination
+
+- AW1520: V1 and V2 workflows support `--depth` and `--max-items`. Step
+  announcements identify each request; binding progress reports counts
+  without exposing values.
+- AW1530: `--paginate` runs up to eight JSON pages from a fixed GET profile
+  using a strict `apiweave-pagination-v1` definition. It distinguishes the
+  end of the collection from the page limit, rejects repeated cursors, and
+  rejects cursor parameter collisions before networking.
+- The source distribution includes the deterministic loopback pagination
+  demonstration and regression tests.
 
 ### v1.15.0 — Dependent API Workflows
 
@@ -1990,6 +2098,9 @@ APIWeave does not retrieve the original school API flag.
 
 ## Python compatibility
 
+- v1.16.0 passed 298 regression tests each on CPython 3.14.11 and CPython
+  3.12.15 in separate dependency environments. Python 3.11.5 remains the
+  declared minimum and was not runtime-tested for this release.
 - v1.15.0 declares Python 3.11.5 as the minimum. The release candidate passed
   284 regression tests on CPython 3.14.11 and on CPython 3.12.15 in a separate
   dependency environment. Python 3.11.5 was not runtime-tested.
