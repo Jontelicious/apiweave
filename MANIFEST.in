@@ -1,3 +1,4 @@
 include docs/banner.png
+include docs/social-preview.jpg
 include examples/*.html examples/*.json examples/*.txt examples/*.xml
 include examples/pagination_fixture.py

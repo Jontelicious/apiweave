@@ -1,14 +1,20 @@
 # APIWeave
 
+![APIWeave illustrated retro workstation with an HTTP request, JSON response and lavender accents](docs/social-preview.jpg)
+
 **API & Web Data Inspection Toolkit**
+
+**Request. Inspect. Analyze.**
 
 APIWeave is a general-purpose terminal toolkit for authorized HTTP and HTTPS
 requests, dependent API workflows, bounded cursor pagination, response
 inspection, and offline analysis of JSON, OpenAPI, HTML, and website metadata.
 
-**v1.16.0 — Bounded API Pagination** · [GitHub releases](https://github.com/Jontelicious/apiweave/releases)
+**Latest release:** [v1.16.0 — Bounded API Pagination](https://github.com/Jontelicious/apiweave/releases/tag/v1.16.0)
 
-![APIWeave terminal banner](docs/banner.png)
+[Quick Start](#quick-start) · [Features](#features) · [Command reference](#usage) · [Workflows](#sequential-workflows) · [Releases](https://github.com/Jontelicious/apiweave/releases)
+
+The cover is illustrative artwork; the terminal banner below shows the application.
 
 ## Quick Start
 
@@ -34,6 +40,8 @@ With the virtual environment active, `python apiweave.py --inspect` is an
 equivalent way to run the demonstration from the checkout.
 
 ## Multi-step API demonstration
+
+![APIWeave terminal banner](docs/banner.png)
 
 This is the original Laboration 1 functionality, retained in the current
 application for instructors and other evaluators. It uses the public
