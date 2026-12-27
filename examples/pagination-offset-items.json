@@ -1,0 +1,11 @@
+{
+  "schema": "apiweave-offset-pagination-v1",
+  "profile": "request-offset-items.json",
+  "offset_param": "skip",
+  "limit_param": "take",
+  "start_offset": 0,
+  "page_size": 2,
+  "items_pointer": "/items",
+  "total_pointer": "/totalResults",
+  "max_pages": 3
+}

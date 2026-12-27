@@ -1,4 +1,4 @@
-"""Serve two synthetic cursor-paginated responses on loopback."""
+"""Serve synthetic cursor and offset pages on loopback."""
 
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -6,6 +6,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 PAGES = {
     "/items": {"items": [{"id": 1}, {"id": 2}], "next_cursor": "page-2"},
     "/items?cursor=page-2": {"items": [{"id": 3}], "next_cursor": None},
+    "/offset-items?skip=0&take=2": {"items": [{"id": 1}, {"id": 2}], "totalResults": 5},
+    "/offset-items?skip=2&take=2": {"items": [{"id": 3}, {"id": 4}], "totalResults": 5},
+    "/offset-items?skip=4&take=2": {"items": [{"id": 5}], "totalResults": 5},
 }
 
 

@@ -1,0 +1,7 @@
+{
+  "schema": "apiweave-request-v1",
+  "request": {
+    "method": "GET",
+    "url": "http://127.0.0.1:8765/offset-items"
+  }
+}

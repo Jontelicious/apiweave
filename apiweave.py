@@ -222,7 +222,7 @@ SENSITIVE_RESPONSE_HEADERS = {
     "www-authenticate",
 }
 
-VERSION = "1.17.0"
+VERSION = "1.18.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -2983,8 +2983,21 @@ def run_workflow_mode(parser, args):
 
 
 PAGINATION_FIELDS = {"schema", "profile", "cursor_param", "cursor_pointer", "max_pages"}
+OFFSET_PAGINATION_FIELDS = {
+    "schema",
+    "profile",
+    "offset_param",
+    "limit_param",
+    "start_offset",
+    "page_size",
+    "items_pointer",
+    "total_pointer",
+    "max_pages",
+}
 PAGINATION_MAX_BYTES = 128 * 1024
 PAGINATION_MAX_PAGES = 8
+PAGINATION_MAX_OFFSET = 2**63 - 1
+PAGINATION_MAX_PAGE_SIZE = 1000
 
 
 class PaginationError(ValueError):
@@ -2992,15 +3005,132 @@ class PaginationError(ValueError):
 
 
 @dataclass(frozen=True, repr=False)
-class Pagination:
-    """The validated fixed request and cursor configuration."""
+class PaginationRequest:
+    """The validated fixed request shared by both pagination schemas."""
 
     max_pages: int
     target: object
     request_path: str
     headers: dict
+
+
+@dataclass(frozen=True, repr=False)
+class Pagination(PaginationRequest):
+    """Cursor pagination using the original definition schema."""
+
     cursor_param: str
     cursor_pointer: tuple[str, ...]
+
+
+@dataclass(frozen=True, repr=False)
+class OffsetPagination(PaginationRequest):
+    offset_param: str
+    limit_param: str
+    start_offset: int
+    page_size: int
+    items_pointer: tuple[str, ...]
+    total_pointer: tuple[str, ...]
+
+    def offset_at(self, page_index):
+        return self.start_offset + page_index * self.page_size
+
+    def request_at(self, offset):
+        return append_request_query(
+            self.request_path,
+            [(self.offset_param, offset), (self.limit_param, self.page_size)],
+        )
+
+
+def pagination_query_name(document, field):
+    name = document[field]
+    if not valid_bound_query_name(name):
+        raise PaginationError(f"{field} must be a valid nonempty query parameter name.")
+    if credential_header_name(name):
+        raise PaginationError(f"{field} uses a credential-like name.")
+    return name
+
+
+def pagination_pointer(document, field):
+    pointer = document[field]
+    if not isinstance(pointer, str) or any(category(char) == "Cs" for char in pointer):
+        raise PaginationError(f"{field} must be a valid Unicode JSON Pointer string.")
+    return parse_pointer(pointer)
+
+
+def pagination_profile(path, query_names):
+    profile = parse_request_profile(path, url_methods=("GET",), json_body_methods=())
+    target, request_path = url_request_target(
+        profile.url,
+        [f"{name}={value}" for name, value in profile.params],
+        url_option="Pagination profile URL",
+        param_option="Pagination profile parameter",
+    )
+    headers = url_request_headers(
+        target.scheme,
+        [f"{name}:{value}" for name, value in profile.headers],
+        (),
+        literal_option="Pagination profile header",
+    )
+    cursor = len(query_names) == 1
+    if len(profile.params) + len(query_names) > MAX_URL_FIELDS:
+        reservation = "one" if cursor else "two"
+        purpose = "the cursor" if cursor else "offset and limit"
+        raise PaginationError(
+            f"Reserve {reservation} of the {MAX_URL_FIELDS} explicit query entries for {purpose}."
+        )
+    # Some servers also treat a literal semicolon as a separator. Check both
+    # readings without changing how the static query goes on the wire.
+    inline = parse_qsl(target.query, keep_blank_values=True)
+    if ";" in target.query:
+        inline.extend(parse_qsl(target.query.replace(";", "&"), keep_blank_values=True))
+    if any(name in query_names for name, _ in (*profile.params, *inline)):
+        parameter = "cursor" if cursor else "offset or limit"
+        raise PaginationError(
+            f"The {parameter} parameter already exists in the profile query."
+        )
+    return target, request_path, headers
+
+
+def parse_offset_pagination(document, profile_path, max_pages):
+    offset_param = pagination_query_name(document, "offset_param")
+    limit_param = pagination_query_name(document, "limit_param")
+    if offset_param == limit_param:
+        raise PaginationError("offset_param and limit_param must be distinct.")
+    start_offset = document["start_offset"]
+    if type(start_offset) is not int or not 0 <= start_offset <= PAGINATION_MAX_OFFSET:
+        raise PaginationError(
+            "start_offset must be a nonnegative signed 64-bit integer."
+        )
+    page_size = document["page_size"]
+    if type(page_size) is not int or not 1 <= page_size <= PAGINATION_MAX_PAGE_SIZE:
+        raise PaginationError(
+            f"page_size must be an integer between 1 and {PAGINATION_MAX_PAGE_SIZE}."
+        )
+    items_pointer = pagination_pointer(document, "items_pointer")
+    total_pointer = pagination_pointer(document, "total_pointer")
+    target, request_path, headers = pagination_profile(
+        profile_path, (offset_param, limit_param)
+    )
+    pagination = OffsetPagination(
+        max_pages,
+        target,
+        request_path,
+        headers,
+        offset_param,
+        limit_param,
+        start_offset,
+        page_size,
+        items_pointer,
+        total_pointer,
+    )
+    last_offset = pagination.offset_at(max_pages - 1)
+    if last_offset > PAGINATION_MAX_OFFSET:
+        raise PaginationError(
+            "The highest scheduled offset exceeds the signed 64-bit range."
+        )
+    # The largest offset has the longest decimal encoding.
+    pagination.request_at(last_offset)
+    return pagination
 
 
 def parse_pagination(path):
@@ -3021,11 +3151,21 @@ def parse_pagination(path):
             "Pagination file must contain valid, bounded UTF-8 JSON."
         ) from None
 
-    if not isinstance(document, dict) or set(document) != PAGINATION_FIELDS:
+    is_offset = (
+        isinstance(document, dict)
+        and document.get("schema") == "apiweave-offset-pagination-v1"
+    )
+    if is_offset:
+        if set(document) != OFFSET_PAGINATION_FIELDS:
+            raise PaginationError(
+                "Offset pagination requires exactly schema, profile, offset_param, limit_param, "
+                "start_offset, page_size, items_pointer, total_pointer, and max_pages."
+            )
+    elif not isinstance(document, dict) or set(document) != PAGINATION_FIELDS:
         raise PaginationError(
             "Pagination requires exactly schema, profile, cursor_param, cursor_pointer, and max_pages."
         )
-    if document["schema"] != "apiweave-pagination-v1":
+    elif document["schema"] != "apiweave-pagination-v1":
         raise PaginationError("Expected an apiweave-pagination-v1 schema.")
     max_pages = document["max_pages"]
     if type(max_pages) is not int or not 1 <= max_pages <= PAGINATION_MAX_PAGES:
@@ -3035,50 +3175,15 @@ def parse_pagination(path):
     reference = document["profile"]
     if not isinstance(reference, str) or not reference or "\0" in reference:
         raise PaginationError("Pagination requires a profile file path.")
-    cursor_param = document["cursor_param"]
-    if not valid_bound_query_name(cursor_param):
-        raise PaginationError(
-            "cursor_param must be a valid nonempty query parameter name."
-        )
-    if credential_header_name(cursor_param):
-        raise PaginationError("cursor_param uses a credential-like name.")
-    pointer = document["cursor_pointer"]
-    if not isinstance(pointer, str) or any(category(char) == "Cs" for char in pointer):
-        raise PaginationError(
-            "cursor_pointer must be a valid Unicode JSON Pointer string."
-        )
     try:
-        cursor_pointer = parse_pointer(pointer)
-        profile = parse_request_profile(
-            Path(path).parent / reference, url_methods=("GET",), json_body_methods=()
+        profile_path = Path(path).parent / reference
+        if is_offset:
+            return parse_offset_pagination(document, profile_path, max_pages)
+        cursor_param = pagination_query_name(document, "cursor_param")
+        cursor_pointer = pagination_pointer(document, "cursor_pointer")
+        target, request_path, headers = pagination_profile(
+            profile_path, (cursor_param,)
         )
-        target, request_path = url_request_target(
-            profile.url,
-            [f"{name}={value}" for name, value in profile.params],
-            url_option="Pagination profile URL",
-            param_option="Pagination profile parameter",
-        )
-        headers = url_request_headers(
-            target.scheme,
-            [f"{name}:{value}" for name, value in profile.headers],
-            (),
-            literal_option="Pagination profile header",
-        )
-        if len(profile.params) >= MAX_URL_FIELDS:
-            raise PaginationError(
-                f"Reserve one of the {MAX_URL_FIELDS} explicit query entries for the cursor."
-            )
-        # Some servers also treat a literal semicolon as a separator. Check both
-        # readings without changing how the static query goes on the wire.
-        inline = parse_qsl(target.query, keep_blank_values=True)
-        if ";" in target.query:
-            inline.extend(
-                parse_qsl(target.query.replace(";", "&"), keep_blank_values=True)
-            )
-        if any(name == cursor_param for name, _ in (*profile.params, *inline)):
-            raise PaginationError(
-                "The cursor parameter already exists in the profile query."
-            )
         append_request_query(request_path, [(cursor_param, "")])
     except ValueError as error:
         raise PaginationError(str(error)) from None
@@ -3103,8 +3208,28 @@ def next_pagination_target(pagination, document, seen):
     return path
 
 
+def validate_offset_page(pagination, document, offset, reported_total):
+    """Check page length and total consistency; return the total and end status."""
+    items = resolve_pointer(document, pagination.items_pointer)
+    if not isinstance(items, list):
+        raise PaginationError("items_pointer must resolve to an array.")
+    total = resolve_pointer(document, pagination.total_pointer)
+    if type(total) is not int or not 0 <= total <= PAGINATION_MAX_OFFSET:
+        raise PaginationError(
+            "total_pointer must resolve to a nonnegative signed 64-bit integer."
+        )
+    if reported_total is not None and total != reported_total:
+        raise PaginationError("Reported total changed between pages.")
+    count = len(items)
+    if count != min(pagination.page_size, max(total - offset, 0)):
+        raise PaginationError(
+            "Page item count does not match the reported total and requested range."
+        )
+    return total, offset + count >= total
+
+
 def run_pagination(pagination, *, timeout, max_response_bytes, depth, max_items):
-    """Render one fully validated page at a time and keep only cursor state."""
+    """Render one page at a time and keep only bounded continuation state."""
     try:
         print(render_banner(sys.stderr), end="\n\n", file=sys.stderr)
     except OSError:
@@ -3112,6 +3237,8 @@ def run_pagination(pagination, *, timeout, max_response_bytes, depth, max_items)
     diag = Diagnostics()
     completed = failed = 0
     stop = "diagnostic failure"
+    is_offset = isinstance(pagination, OffsetPagination)
+    reported_total = None
     seen = set()
     request_path = pagination.request_path
     for page in range(1, pagination.max_pages + 1):
@@ -3124,6 +3251,9 @@ def run_pagination(pagination, *, timeout, max_response_bytes, depth, max_items)
         ):
             failed = 1
             break
+        if is_offset:
+            offset = pagination.offset_at(page - 1)
+            request_path = pagination.request_at(offset)
         result = execute_http_request(
             pagination.target,
             request_path,
@@ -3157,7 +3287,14 @@ def run_pagination(pagination, *, timeout, max_response_bytes, depth, max_items)
                     max_items=max_items,
                     document=result.data,
                 )
-                request_path = next_pagination_target(pagination, result.data, seen)
+                sys.stdout.flush()
+                if is_offset:
+                    reported_total, at_end = validate_offset_page(
+                        pagination, result.data, offset, reported_total
+                    )
+                else:
+                    request_path = next_pagination_target(pagination, result.data, seen)
+                    at_end = request_path is None
             except OSError as error:
                 stop, message = "presentation failure", output_failure_message(error)
             except ValueError as error:
@@ -3172,7 +3309,7 @@ def run_pagination(pagination, *, timeout, max_response_bytes, depth, max_items)
         completed += 1
         if not diag.write("[ OK ]", f"Page {page} completed", GREEN):
             break
-        if request_path is None:
+        if at_end:
             stop = "end of collection"
             break
         if page == pagination.max_pages:
@@ -3336,8 +3473,8 @@ def main(argv=None):
         metavar="FILE",
         default=argparse.SUPPRESS,
         help="Inspect up to eight JSON pages from a fixed GET profile using "
-        "an apiweave-pagination-v1 definition and a JSON Pointer cursor. "
-        "Null or empty cursor ends the collection. Accepts --timeout, "
+        "an apiweave-pagination-v1 cursor definition or an "
+        "apiweave-offset-pagination-v1 offset-and-limit definition. Accepts --timeout, "
         "--max-response-size, --depth, and --max-items",
     )
     modes.add_argument(

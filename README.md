@@ -7,10 +7,12 @@
 **Request. Inspect. Analyze.**
 
 APIWeave is a general-purpose terminal toolkit for authorized HTTP and HTTPS
-requests, dependent API workflows, bounded cursor pagination, response
+requests, dependent API workflows, bounded cursor and offset pagination, response
 inspection, and offline analysis of JSON, OpenAPI, HTML, and website metadata.
 
-**Latest release:** [v1.17.0 — OpenAPI-assisted Request Profiles](https://github.com/Jontelicious/apiweave/releases/tag/v1.17.0)
+**Release candidate:** v1.18.0 — Bounded Offset Pagination
+
+**Latest published release:** [v1.17.0 — OpenAPI-assisted Request Profiles](https://github.com/Jontelicious/apiweave/releases/tag/v1.17.0)
 
 [Quick Start](#quick-start) · [Features](#features) · [Command reference](#usage) · [Workflows](#sequential-workflows) · [Releases](https://github.com/Jontelicious/apiweave/releases)
 
@@ -112,7 +114,7 @@ arguments, APIWeave processes only the first species.
 - [General-purpose HTTP requests](#general-purpose-http-requests)
 - [Request profiles](#request-profiles)
 - [Sequential workflows](#sequential-workflows)
-- [Cursor pagination](#cursor-pagination)
+- [Pagination](#pagination)
 - [Manual demo requests and snapshots](#manual-demo-requests)
 - [Offline JSON inspection and navigation](#offline-json-inspection-and-navigation)
 - [Offline JSON comparison](#offline-json-comparison)
@@ -140,8 +142,8 @@ arguments, APIWeave processes only the first species.
   `apiweave-request-v1` profiles in declared order against one shared origin,
   with optional V2 bindings from earlier JSON responses, structural display
   limits, fail-fast execution, and a final step summary.
-- Bounded cursor pagination with `--paginate`: inspect up to eight JSON pages
-  from a fixed GET profile using a documented continuation cursor.
+- Bounded pagination with `--paginate`: inspect up to eight JSON pages from a
+  fixed GET profile using a documented cursor or offset-and-limit convention.
 - Response output control with `--url` and `--profile`: `--headers-only` for
   header-only display, and `--json-path`, `--depth` and `--max-items` for JSON
   display control, shared with offline JSON inspection.
@@ -203,12 +205,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.17.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.18.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.17.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.18.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -297,7 +299,7 @@ python apiweave.py --help
 - `--profile FILE`: execute exactly one request from a local JSON request
   profile. See [Request profiles](#request-profiles) for the schema and rules.
 - `--paginate FILE`: inspect successive JSON pages using a local
-  [pagination definition](#cursor-pagination) and a GET profile.
+  [pagination definition](#pagination) and a GET profile.
 - `--max-response-size N`: set the response body limit for `--url`, `--profile`,
   each workflow step, or each pagination page. Range: 1–16 MiB, default 1 MiB.
   Specify at most once.
@@ -353,7 +355,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.17.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.18.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -462,7 +464,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.17.0                                   | o
+  o | APIWeave v1.18.0                                   | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -1032,11 +1034,18 @@ in diagnostics or result representations. Responses and queries can contain
 sensitive data. Bind only data intended for the destination service, which
 may log query parameters. APIWeave cannot detect every secret.
 
-## Cursor pagination
+## Pagination
 
-Use `--paginate FILE` with a documented cursor convention on an authorized
-HTTP or HTTPS endpoint. The strict JSON definition requires exactly five
-fields and is limited to 128 KiB:
+Use `--paginate FILE` on an authorized HTTP or HTTPS endpoint. Choose
+`apiweave-pagination-v1` for cursor pagination or
+`apiweave-offset-pagination-v1` for offset-and-limit pagination. The definition
+is strict JSON, limited to 128 KiB, and must contain exactly the fields shown
+for its schema. `profile` names a local `apiweave-request-v1` GET profile.
+Relative paths resolve against the pagination definition's directory. Both
+files are validated before the first request. Set `max_pages` to an integer
+from 1 to 8. Booleans do not count as integers.
+
+### Cursor pagination
 
 ```json
 {
@@ -1048,10 +1057,7 @@ fields and is limited to 128 KiB:
 }
 ```
 
-`profile` names a local `apiweave-request-v1` GET profile. Relative paths
-resolve against the pagination definition's directory. Both files are
-validated before the first request. Set `max_pages` to an integer from
-1 to 8. `cursor_param` must be a nonempty query parameter name without `=`,
+`cursor_param` must be a nonempty query parameter name without `=`,
 control or format characters, invalid Unicode, or a recognized credential-like
 name. It must not match any static parameter name, including names decoded
 from the profile URL query. The collision check is case-sensitive and checks
@@ -1067,41 +1073,92 @@ missing JSON, and unresolved pointers fail the page.
 
 `null` and `""` explicitly end the collection. Otherwise each continuation
 appends one encoded cursor to the original static target, preserving static
-order and repeats. The method, origin, path, headers, and body cannot change.
-APIWeave rejects repeated encoded cursors. It does not interpret next-page
-URLs, redirects, `Link` or other continuation headers, page numbers, offsets,
-or cursors that must be sent in a header or body.
+order and repeats. APIWeave rejects repeated encoded cursors and does not
+support cursors that must be sent in a header or body. The final allowed page
+still validates its cursor. Cursors can contain sensitive data. Use only cursor
+data intended for the configured service, which may log query parameters.
 
-The final allowed page still validates its cursor. `PAGINATION SUMMARY`
-reports completed and failed pages when stdout is writable. A page counts
-as complete after rendering and cursor validation. Both `end of collection`
-and `page limit reached` exit `0`; reaching the limit does not confirm that
-the collection is complete. Runs stop on the first failure with exit `1`,
-preserving earlier output. Invalid arguments or configuration exit `2` before
-networking. Page and continuation diagnostics omit cursor values and request paths.
-A failed diagnostic blocks subsequent requests without changing the outcome
-of a completed page.
+### Offset pagination
+
+```json
+{
+  "schema": "apiweave-offset-pagination-v1",
+  "profile": "request-offset-items.json",
+  "offset_param": "skip",
+  "limit_param": "take",
+  "start_offset": 0,
+  "page_size": 2,
+  "items_pointer": "/items",
+  "total_pointer": "/totalResults",
+  "max_pages": 3
+}
+```
+
+The definition owns both query parameters. Their names must be distinct and
+follow the same name and collision rules as `cursor_param`. Leave them out
+of both the profile's explicit parameters and its URL query. Offset pagination
+reserves two of the 32 explicit query entries. Each request appends the offset
+first and the limit second to the original target, preserving all other static
+entries, their order, and any repeated names.
+
+`start_offset` is an integer from 0 to 9223372036854775807, and `page_size`
+is an integer from 1 to 1000. The first request uses `start_offset`; subsequent
+requests add one `page_size` per page. The limit always equals `page_size`.
+APIWeave checks the largest scheduled offset and its encoded 8 KiB request
+target limit before networking.
+
+Both JSON Pointers are required and resolve against the complete validated
+JSON document. `items_pointer` must select an array. `total_pointer` must
+select a nonnegative signed 64-bit integer that stays the same across all pages.
+At each offset, the array length must equal
+`min(page_size, max(total - offset, 0))`. This permits a partial last page
+and requires an empty array when the collection is empty or the starting
+offset is at or beyond the total. Changed totals and inconsistent lengths
+fail the page, including on the final allowed page.
+
+The run reaches `end of collection` when the requested offset plus the
+returned count reaches or exceeds the reported total. If the last allowed
+page is valid but falls short of that end, the run reports `page limit reached`.
+An end reached from a nonzero starting offset only describes the requested
+range. Stable totals and valid lengths do not guarantee a consistent server
+snapshot, correct ordering, or unique records in a mutable collection.
+
+### Shared limits and results
+
+The method, scheme, authority, path, and headers stay fixed for the run.
+APIWeave does not follow redirects, response-provided URLs, or `Link` headers.
+The existing HTTP request-target and transport checks still apply, including
+TLS certificate and hostname verification for HTTPS, HTTP framing validation,
+and bounded response reads.
+It inspects pages individually and retains only bounded continuation state,
+without storing or aggregating collection records.
+
+`PAGINATION SUMMARY` reports completed and failed pages when stdout is
+writable. A page counts as complete after rendering, flushing stdout, and
+validating continuation or termination. A buffered stdout write failure
+fails the current page before any subsequent request, for either schema.
+Both `end of collection` and `page limit reached` exit `0`; reaching the limit
+does not confirm that the collection is complete. Runs stop on the first
+failure with exit `1`, preserving earlier output. Invalid arguments or
+configuration exit `2` before networking. Page and continuation diagnostics omit
+query values and request paths. A failed diagnostic blocks subsequent requests
+without changing the outcome of a completed page.
 
 Each optional control can appear once: `--timeout` (0.1–60 seconds per socket
 operation, default 10), `--max-response-size` (1–16 MiB per page, default 1),
 `--depth` (0–10, default 2), and `--max-items` (1–1000 per array, default 10).
-Display limits apply to every page without affecting validation or cursor
-extraction. The timeout does not bound DNS resolution or total elapsed time.
+Display limits apply to every page without affecting validation or
+continuation. The timeout does not bound DNS resolution or total elapsed time.
 Pagination accepts no other options, including request overrides, CLI
 credential headers, custom CA bundles, JSON Pointer display selection, raw
 body or header display, snapshots, and exports.
 
-APIWeave inspects pages individually and keeps only bounded cursor state
-between requests. It does not store cursors or aggregate the collection.
-Cursors can contain sensitive data. Use only cursor data intended for the
-configured service, which may log query parameters.
-
 ### Local demonstration
 
-Use the checkout or unpack `apiweave-1.17.0.tar.gz` and change into its
-`apiweave-1.17.0` directory. Install APIWeave in a virtual environment as in
-[Quick Start](#quick-start). If you already installed the wheel, use its
-`apiweave` command with the unpacked example files.
+Use a checkout or source distribution that includes both examples. Install
+APIWeave in a virtual environment as in [Quick Start](#quick-start). If you
+already installed the matching wheel, use its `apiweave` command with the
+example files.
 
 From that source directory, start the synthetic API in one terminal:
 
@@ -1113,13 +1170,39 @@ In another terminal, run:
 
 ```bash
 apiweave --paginate examples/pagination-items.json --depth 1 --max-items 1
+apiweave --paginate examples/pagination-offset-items.json --depth 1 --max-items 1
 ```
 
-The fixture listens on `127.0.0.1:8765` and serves two pages. The summary
-reports two pages completed and `end of collection`. Set `max_pages` to `1`
-in a copy of the definition beside the profile to see `page limit reached`.
-Run the same command with the copied definition to see one page completed.
-Stop the fixture with Ctrl+C.
+The fixture listens on `127.0.0.1:8765`. The cursor run reports two pages
+completed. The offset run reports three, with a partial last page. Both report
+`end of collection`. Set `max_pages` to `1` in a copy of either definition
+beside its profile to see one completed page and `page limit reached`. Stop the
+fixture with Ctrl+C.
+
+### Optional UK Parliament example
+
+The [UK Parliament Members API specification](https://members-api.parliament.uk/swagger/v1/swagger.json)
+documents `GET /api/Location/Constituency/Search`, the `skip` and `take` query
+parameters, and a maximum `take` of 20. To try that operation, save this
+profile as `request-parliament-constituencies.json`:
+
+```json
+{
+  "schema": "apiweave-request-v1",
+  "request": {
+    "method": "GET",
+    "url": "https://members-api.parliament.uk/api/Location/Constituency/Search",
+    "params": [["searchText", "London"]]
+  }
+}
+```
+
+Copy the offset definition above beside the profile, change `profile` to
+`request-parliament-constituencies.json`, and set `page_size` to `20`. Run
+`apiweave --paginate FILE` with the copied definition. The specification
+describes `items` and `totalResults` but does not guarantee all of APIWeave's
+strict count, total consistency, and termination requirements. Live Parliament
+offset pagination has not been verified.
 
 ## Manual demo requests
 
@@ -1959,7 +2042,7 @@ APIWeave is a single-command terminal application with seven flat modules.
 `apiweave.VERSION` supplies the distribution and application version:
 
 - `apiweave.py` — CLI entry point: argument validation, the PokéAPI workflow,
-  bounded V1 and V2 workflows, cursor pagination, general-purpose and
+  bounded V1 and V2 workflows, cursor and offset pagination, general-purpose and
   demo requests, snapshot export, and terminal rendering.
 - `openapi_reader.py` — offline OpenAPI 3.x reader with bounded parsing,
   filtering, and terminal-safe report rendering.
@@ -2025,6 +2108,17 @@ across stages, and structured functions with `try`/`except` error handling
 APIWeave does not retrieve the original school API flag.
 
 ## Changelog
+
+### v1.18.0 — Bounded Offset Pagination
+
+- `--paginate` accepts `apiweave-offset-pagination-v1` alongside the existing
+  `apiweave-pagination-v1` cursor schema. Offset definitions own both query
+  parameters and verify an exact item count and stable total on every page.
+- Both schemas stop after at most eight requests and distinguish a natural end
+  from the page limit. Page output is flushed before continuation so a buffered
+  write failure prevents further requests and does not count the page as complete.
+- The source distribution includes both definitions and profiles, plus the
+  extended deterministic loopback fixture.
 
 ### v1.17.0 — OpenAPI-assisted Request Profiles
 
