@@ -112,6 +112,13 @@ def parse_request_profile(path, *, url_methods, json_body_methods):
         # A NUL byte in the path makes os.open raise ValueError; report it
         # through the same usage-error path as an unreadable file.
         raise ProfileError("Could not read the profile file.") from None
+    return decode_request_profile(
+        data, url_methods=url_methods, json_body_methods=json_body_methods
+    )
+
+
+def decode_request_profile(data, *, url_methods, json_body_methods):
+    """Validate the exact bytes read from disk or prepared for publication."""
     if len(data) > PROFILE_MAX_BYTES:
         raise ProfileError("Profile exceeds the 128 KiB size limit.")
     try:

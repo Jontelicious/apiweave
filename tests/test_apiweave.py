@@ -603,11 +603,11 @@ class RequestModeTests(unittest.TestCase):
         self.https.assert_not_called()
 
     def test_snapshot_link_failure_preserves_stdout_and_cleans_up(self):
-        hardlink_to = Path.hardlink_to
+        original_link = os.link
 
-        def link_after_collision(destination, temporary):
-            destination.symlink_to("missing.json")
-            hardlink_to(destination, temporary)
+        def link_after_collision(source, destination, **kwargs):
+            os.symlink("missing.json", destination, dir_fd=kwargs["dst_dir_fd"])
+            original_link(source, destination, **kwargs)
 
         for link, message in (
             (link_after_collision, "The destination already exists."),
@@ -616,7 +616,7 @@ class RequestModeTests(unittest.TestCase):
             with self.subTest(message=message), TemporaryDirectory() as directory:
                 path = Path(directory) / "snapshot.json"
                 self.connection.getresponse.return_value = http_response(b'{"id":1}')
-                with patch.object(Path, "hardlink_to", autospec=True, side_effect=link):
+                with patch("apiweave.os.link", side_effect=link):
                     status, stdout, stderr = run_cli(
                         "--request",
                         "jsonplaceholder-post",
@@ -665,16 +665,16 @@ class RequestModeTests(unittest.TestCase):
             self.assertEqual(list(path.parent.iterdir()), [])
 
     def test_snapshot_cleanup_warning_preserves_success(self):
-        cleanup = TemporaryDirectory.cleanup
+        rmdir = os.rmdir
 
-        def cleanup_with_error(temporary):
-            cleanup(temporary)
+        def cleanup_with_error(path, **kwargs):
+            rmdir(path, **kwargs)
             raise OSError("fixture-private-detail")
 
         with TemporaryDirectory() as directory:
             path = Path(directory) / "snapshot.json"
             self.connection.getresponse.return_value = http_response(b"{}")
-            with patch.object(TemporaryDirectory, "cleanup", cleanup_with_error):
+            with patch("apiweave.os.rmdir", side_effect=cleanup_with_error):
                 status, stdout, stderr = run_cli(
                     "--request", "postman-echo", "--save-response", str(path)
                 )
@@ -973,10 +973,10 @@ class BannerPresentationTests(unittest.TestCase):
         with patch.object(apiweave, "VERSION", "9.9.9"):
             rebuilt = "".join(text for text, _colour in apiweave._banner_segments())
         self.assertIn("APIWeave v9.9.9", rebuilt)
-        self.assertEqual(apiweave.VERSION, "1.16.0")
-        self.assertIn("APIWeave v1.16.0", apiweave.BANNER)
+        self.assertEqual(apiweave.VERSION, "1.17.0")
+        self.assertIn("APIWeave v1.17.0", apiweave.BANNER)
         self.assertNotIn("1.8.1", apiweave.BANNER)
-        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.16.0\n", ""))
+        self.assertEqual(run_cli("--version"), (0, "APIWeave 1.17.0\n", ""))
 
     def test_readme_banner_example_matches_banner(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
@@ -1691,7 +1691,7 @@ class JsonInspectionTests(unittest.TestCase):
             XDG_CACHE_HOME=str(self.directory / "cache"),
         )
         for args, expected, message in (
-            (("--version",), 0, "APIWeave 1.16.0"),
+            (("--version",), 0, "APIWeave 1.17.0"),
             (("--help",), 0, "--read-json FILE"),
             (
                 ("--read-json=./" + self.path.name, "--json-path", "/data/0"),
@@ -3614,7 +3614,7 @@ class HtmlExportTests(unittest.TestCase):
         self.assertEqual(link.readlink(), Path("missing.json"))
         self.assertEqual(self.html.read_bytes(), b"<p>Fixture")
         failed = self.directory / "failed.json"
-        with patch.object(Path, "hardlink_to", side_effect=OSError("private detail")):
+        with patch("apiweave.os.link", side_effect=OSError("private detail")):
             status, stdout, stderr = self.export(failed, "json", "--select", "p")
         self.assertEqual((status, stdout), (1, ""))
         self.assertNotIn("private detail", stderr)

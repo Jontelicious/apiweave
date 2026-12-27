@@ -10,11 +10,18 @@ APIWeave is a general-purpose terminal toolkit for authorized HTTP and HTTPS
 requests, dependent API workflows, bounded cursor pagination, response
 inspection, and offline analysis of JSON, OpenAPI, HTML, and website metadata.
 
-**Latest release:** [v1.16.0 — Bounded API Pagination](https://github.com/Jontelicious/apiweave/releases/tag/v1.16.0)
+**Latest release:** [v1.17.0 — OpenAPI-assisted Request Profiles](https://github.com/Jontelicious/apiweave/releases/tag/v1.17.0)
 
 [Quick Start](#quick-start) · [Features](#features) · [Command reference](#usage) · [Workflows](#sequential-workflows) · [Releases](https://github.com/Jontelicious/apiweave/releases)
 
 The cover is illustrative artwork; the terminal banner below shows the application.
+
+**File publication compatibility change in v1.17.0:** Generated profiles,
+response snapshots, HTML exports and PokéAPI JSON exports now require a
+supported Linux ext4, Btrfs, XFS or tmpfs destination. See the
+[new-file publication requirements](#new-file-publication-requirements)
+for mount metadata, directory-descriptor operations and destination permissions.
+Snapshot preflight can pass and publication can still fail after HTTP has been sent.
 
 ## Quick Start
 
@@ -110,6 +117,7 @@ arguments, APIWeave processes only the first species.
 - [Offline JSON inspection and navigation](#offline-json-inspection-and-navigation)
 - [Offline JSON comparison](#offline-json-comparison)
 - [Offline OpenAPI inspection](#offline-openapi-inspection)
+- [Generate a request profile from OpenAPI](#generate-a-request-profile-from-openapi)
 - [Offline HTML inspection](#offline-html-inspection)
 - [Offline website metadata inspection](#offline-website-metadata-inspection)
 - [Multi-step request dependencies](#how-the-requests-depend-on-each-other)
@@ -143,6 +151,9 @@ arguments, APIWeave processes only the first species.
   HTTP response metadata and optional snapshot saving.
 - Offline inspection of local OpenAPI 3.x documents with method and path
   filtering.
+- Offline [request profile generation](#generate-a-request-profile-from-openapi)
+  from an explicitly selected `GET` or `HEAD` in OpenAPI 3.0/3.1 JSON.
+  Supply a base URL and supported path and query values, then execute separately.
 - Offline inspection and comparison of `apiweave-response-v1` response
   snapshots, including snapshots from earlier APIWeave versions.
 - Offline JSON structure inspection with JSON Pointer navigation and bounded
@@ -192,12 +203,12 @@ in a separate virtual environment:
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install ./dist/apiweave-1.16.0-py3-none-any.whl
+python -m pip install ./dist/apiweave-1.17.0-py3-none-any.whl
 ```
 
 With pipx already installed and its executable directory on PATH, use
 `pipx install .` from the checkout or
-`pipx install ./dist/apiweave-1.16.0-py3-none-any.whl` for the local wheel.
+`pipx install ./dist/apiweave-1.17.0-py3-none-any.whl` for the local wheel.
 This creates an isolated environment without installing into system Python or
 requiring virtual environment activation. Check the selected interpreter
 if sitemap inspection is needed: pipx does not change the linked Expat version.
@@ -290,7 +301,8 @@ python apiweave.py --help
 - `--max-response-size N`: set the response body limit for `--url`, `--profile`,
   each workflow step, or each pagination page. Range: 1–16 MiB, default 1 MiB.
   Specify at most once.
-- `--param KEY=VALUE`: repeat to add query parameters with `--url` or `--request postman-echo`.
+- `--param KEY=VALUE`: repeat to add query parameters with `--url`,
+  `--request postman-echo`, or OpenAPI profile generation (`--generate-profile`).
 - `--json VALUE`: send inline JSON with `--url`. `--request postman-echo-post`
   requires one JSON object and does not accept `--param`.
 - `--save-response FILE`: save a response snapshot to a new file. Use once with
@@ -317,14 +329,20 @@ python apiweave.py --help
   metadata and final-response headers. Suppresses body and JSON display;
   cannot be combined with `--show-body`, `--show-headers`, `--json-path`,
   `--depth`, or `--max-items`.
-- `--openapi FILE`: inspect a local OpenAPI 3.x JSON document without network
-  access. May be specified only once per invocation.
-- `--openapi-method METHOD`: with `--openapi`, show only operations with this
-  method. Standard methods match in any case; custom `additionalOperations`
-  names match exactly. The value must be an ASCII letter followed by at most
-  31 ASCII letters, digits, or `!#$&^_.+-` characters.
-- `--openapi-path PATH`: with `--openapi`, show only operations whose
-  documented path equals `PATH` exactly. The value must start with `/`.
+- `--openapi FILE`: read a local OpenAPI 3.x JSON document for offline inspection
+  or profile generation. May be specified only once per invocation.
+- `--openapi-method METHOD`: select the method for inspection or generation.
+  For inspection, standard methods match in any case and custom
+  `additionalOperations` names match exactly. Inspection accepts an ASCII
+  letter followed by at most 31 ASCII letters, digits, or `!#$&^_.+-` characters.
+- `--openapi-path PATH`: select an exact documented path for inspection or
+  generation. The value must start with `/`.
+- `--generate-profile FILE`: create a new local request profile from one explicit
+  OpenAPI 3.0 or 3.1 JSON operation. Requires `--openapi`, `--openapi-method GET|HEAD`,
+  `--openapi-path`, and `--base-url`. Never overwrites or sends requests.
+- `--base-url URL`: supply the HTTP(S) origin and optional fixed base path for generation.
+- `--path-param NAME=VALUE`: supply a path parameter for generation (repeatable).
+  Use the existing repeatable `--param NAME=VALUE` for query parameters.
 - `--html FILE`: inspect one local HTML document offline.
 - `--select SELECTOR`: extract text from CSS matches in the HTML document.
 - `--attr ATTRIBUTE`: with `--select`, extract one named attribute instead of text.
@@ -335,7 +353,7 @@ python apiweave.py --help
   `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
 - `-h`, `--help`: show the banner, grouped options, defaults, and examples
   without network access.
-- `--version`: print `APIWeave 1.16.0` and exit `0` without network access,
+- `--version`: print `APIWeave 1.17.0` and exit `0` without network access,
   banner output, cache creation, or file access. It cannot be combined with
   other options.
 
@@ -346,9 +364,9 @@ The no-argument PokéAPI workflow can send network requests. Explicit modes
 exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
 
 `--openapi-method` and `--openapi-path` require `--openapi` and are rejected in
-every other mode. Using both filters selects the operations that match both
-(AND). Filtered reports keep the document header, servers, security lines and
-component index, and start with `Operations: <matching> of <total> match the
+every other mode. In inspection, using both filters selects the operations
+that match both (AND). Filtered reports keep the document header, servers,
+security lines and component index, and start with `Operations: <matching> of <total> match the
 given filters.`; the counts are computed before the report and never depend on
 report truncation. When nothing matches, the report says
 `No matching operations.` and the command still exits `0`. Filtering happens
@@ -372,11 +390,13 @@ for success or help, `1` for request, workflow, export, or document errors, and
 
 The export contains `species` (the selected species) and `evolution` (a tree
 whose nodes have `name` and `evolves_to` fields). It excludes raw API responses
-and terminal messages. Choose a new filename with no trailing slash in an
-existing directory on a filesystem that supports hard links. Existing files
-are never overwritten. If temporary file cleanup fails after the report is
-saved, APIWeave prints a warning and exits successfully. Without
-`--export-json`, APIWeave saves no report.
+and terminal messages. Choose a new filename with no trailing slash and follow
+the [new-file publication requirements](#new-file-publication-requirements).
+Existing files are never overwritten. Exports use the normal permissions for
+new files in the destination (requested mode `0666`, limited by the umask
+or inherited POSIX ACL). If temporary file cleanup fails after the report is
+saved, APIWeave prints a warning and exits successfully.
+Without `--export-json`, APIWeave saves no report.
 
 ### Everyday command reference
 
@@ -442,7 +462,7 @@ Example `python apiweave.py` run with an empty local cache:
 
 ```text
     .----------------------------------------------------.
-  o | APIWeave v1.16.0                                   | o
+  o | APIWeave v1.17.0                                   | o
   o | API & Web Data Inspection Toolkit                  | o
   o |----------------------------------------------------| o
   o | ADDR   HEX                         ASCII           | o
@@ -1078,8 +1098,8 @@ configured service, which may log query parameters.
 
 ### Local demonstration
 
-Use the checkout or unpack `apiweave-1.16.0.tar.gz` and change into its
-`apiweave-1.16.0` directory. Install APIWeave in a virtual environment as in
+Use the checkout or unpack `apiweave-1.17.0.tar.gz` and change into its
+`apiweave-1.17.0` directory. Install APIWeave in a virtual environment as in
 [Quick Start](#quick-start). If you already installed the wheel, use its
 `apiweave` command with the unpacked example files.
 
@@ -1202,10 +1222,12 @@ request body, headers, parameters, or effective URL. Echoed queries, URLs,
 and JSON can still appear in `response` and will be persisted. Credential-name
 filtering does not guarantee confidentiality. Use only synthetic data.
 
-Choose a new filename in an existing directory on a filesystem that supports
-hard links. APIWeave checks the destination before sending the request, then
-publishes the fully written file without replacing existing paths, including
-symbolic links. The temporary directory is private, and the snapshot has mode
+Choose a destination that meets the
+[new-file publication requirements](#new-file-publication-requirements).
+Before sending the request, APIWeave checks that the parent directory exists
+and the filename is available. The filesystem and permission checks run at
+publication time. Publication atomically links the fully written file without
+replacing existing paths, including symbolic links. The snapshot has mode
 `0600` or stricter. The complete UTF-8 snapshot, including metadata and the
 final newline, must fit in 512 KiB. It is never truncated.
 
@@ -1265,15 +1287,19 @@ Nothing in the response is sanitized or anonymized.
   overflowing numbers are rejected, never saved. Terminal output stays
   structural and bounded, so the file can hold far more than the screen shows.
   With `--show-body`, stdout is still limited to 512 KiB of formatted JSON.
-- **Destination and exit statuses**: the destination is checked before the
-  request and must be a new file in an existing directory; otherwise the
-  command exits `1` without sending anything. An existing path is never
-  replaced. If the response cannot be saved, or publication fails after a
-  valid response, a diagnostic goes to stderr, the command exits `1`, and no
-  snapshot remains. Temporary files are removed unless a cleanup warning
-  reports otherwise. Stdout keeps its ordinary content: the
-  structural report by default, or the body output with `--show-body`. Demo
-  requests keep their JSON stdout in the same situation.
+- **Destination and exit statuses**: preflight checks that the parent
+  directory exists and the filename is available. A preflight failure exits
+  `1` before sending the request. At publication time, APIWeave checks the
+  filesystem, ownership, effective permissions and sticky bit under the
+  [new-file publication requirements](#new-file-publication-requirements).
+  Publication can fail after the HTTP request has already been sent. The
+  final atomic link never overwrites an existing path, even if a competing
+  writer claimed it after preflight. A save failure exits `1` with a diagnostic
+  on stderr and publishes no snapshot. A diagnostic failure can also exit `1`
+  after a completed snapshot was saved. Temporary files are removed unless
+  a cleanup warning reports otherwise. Stdout keeps its ordinary content:
+  the structural report by default, the body with `--show-body`, or JSON
+  for demo requests.
 - **Operation identity**: every such snapshot records the reserved operation
   `url-get`. The request URL, query parameters, request headers, response
   headers, environment variable names and credential values are never stored
@@ -1569,6 +1595,101 @@ Components:
 Documented behavior only. No requests sent.
 ```
 
+## Generate a request profile from OpenAPI
+
+Inspect an operation in the synthetic catalogue, then generate a profile for
+that exact documented path and method:
+
+```bash
+python apiweave.py --openapi examples/openapi-catalogue.json \
+  --openapi-method GET --openapi-path '/products/{id}'
+
+python apiweave.py --openapi examples/openapi-catalogue.json \
+  --openapi-method GET --openapi-path '/products/{id}' \
+  --base-url https://api.example.com/v1 --path-param id=42 \
+  --param language=en --generate-profile request-product.json
+
+cat request-product.json
+```
+
+Generated profiles are executable request definitions. Inspect the URL and
+parameter values before running a separate `--profile` command. The example
+uses an illustrative host. Use a base URL you are authorized to contact for
+execution, such as a local test fixture serving the selected path.
+
+```bash
+python apiweave.py --profile request-product.json
+```
+
+Generation is offline: no DNS lookups, HTTP requests, or reference resolution.
+It reads one local OpenAPI 3.0 or 3.1 UTF-8 JSON file up to 10 MiB. Duplicate
+JSON keys and ambiguous operations are rejected. The supplied HTTP(S) base URL
+may include a fixed base path, but no credentials, query, fragment, or server
+variables. Documented servers are ignored. The selected path is appended to
+that base; repeated slashes, dot segments, matrix parameters, and escapes of
+anything outside URI-unreserved ASCII are rejected in literal paths.
+After substitution, a templated path is rejected if it matches any other
+concrete documented path, regardless of the methods that path declares.
+Unreserved percent escapes compare equal to their literal characters.
+This comparison does not rewrite the generated request path.
+
+Supply every required path and query parameter explicitly. Operation-level
+parameters override path-level parameters with the same name and location.
+Optional parameters may be omitted; examples and defaults are never used.
+The subset supports inline string, integer (ASCII digits with optional sign),
+and boolean (`true` or `false`) schemas, simple path and form query serialization
+(including their defaults). Path placeholders occupy whole segments and use
+URI-unreserved ASCII names. Path values must also be nonempty URI-unreserved
+ASCII (`A–Z`, `a–z`, `0–9`, `-`, `.`, `_`, `~`), excluding `.` and `..`.
+Query pairs retain input order and values are stored as strings. The existing
+request limits apply, including 32 query pairs and an 8 KiB encoded target.
+
+Selected parameter schemas must be inline. APIWeave ignores schema `x-`
+extension metadata and rejects unresolved references that affect construction.
+Content-based parameters, arrays, objects, and `allowReserved: true` are
+unsupported for supplied or required parameters.
+APIWeave checks scalar syntax; it does not validate JSON
+Schema constraints such as `enum`, `format`, `minimum`, `maximum`, `pattern`,
+or composition. Operations must allow anonymous access under their effective
+security declaration. Required headers, cookies, or request bodies are rejected.
+Optional headers, cookies, and request bodies are omitted.
+
+The validated `apiweave-request-v1` JSON file is limited to 128 KiB.
+Publication follows the [requirements below](#new-file-publication-requirements).
+Permissions are at most `0600`. Restrictive permissions and credential-name
+screening do not guarantee that the profile contains no sensitive information.
+
+### New-file publication requirements
+
+Generated profiles, response snapshots, HTML exports and PokéAPI JSON exports
+require an existing destination directory and a new filename. The directory
+must be readable, writable and searchable by the current user, and owned by
+that user or root. A group- or world-writable directory must have the sticky bit.
+Publication requires Linux directory-descriptor operations and an identifiable
+local ext4, Btrfs, XFS or tmpfs mount. APIWeave reads mount IDs from the held
+directory descriptors via `/proc/self/fdinfo` and checks `/proc/self/mountinfo`.
+The staging directory must be on the same mount as the destination.
+Other filesystems, unavailable mount information and unsupported platforms
+fail without publishing a file.
+
+Publication and inherited POSIX ACL behavior were tested on real tmpfs and
+XFS. Ext4 and Btrfs admission was tested with mocked mount metadata only.
+
+On these filesystems, the kernel enforces sticky-directory rules and bounds
+named-user and group POSIX ACL access by the group mode bits. Creation modes
+also bound inherited ACL access. APIWeave does not remove or modify ACLs.
+
+APIWeave holds the destination and verified private staging directories open
+through publication. It creates the staging file exclusively and hard-links
+it into the held destination directory only after a successful write and close.
+The link fails if another writer already claimed the filename, even with a
+symlink. Cleanup removes the staging file through its directory descriptor.
+If cleanup cannot verify the staging directory, it leaves that name alone
+and warns that staging artifacts may remain. Admission relies on trustworthy
+kernel mount information in `/proc`. These guarantees exclude privileged
+changes, arbitrary filesystem changes made by the same user, and compromised
+filesystem implementations.
+
 ## Offline HTML inspection
 
 ```bash
@@ -1691,8 +1812,8 @@ supports it. JSON preserves extracted values without this transformation.
 The complete UTF-8 file, including syntax and line endings, must fit in
 512 KiB. Export uses full extracted values instead of shortened terminal
 previews. An oversized export, unsupported table CSV, or a write failure
-exits `1` without publishing a partial file. The destination must be new,
-with an existing parent directory on a filesystem that supports hard links.
+exits `1` without publishing a partial file. The destination must meet the
+[new-file publication requirements](#new-file-publication-requirements).
 Existing files and symlinks are never replaced. Exported files have mode
 `0600` or stricter. Export uses the same offline extraction rules, including
 control exclusion and the selector depth limit.
@@ -1833,7 +1954,7 @@ evolution-chain URL can reuse its validated response within the same run.
 
 ## Architecture
 
-APIWeave is a single-command terminal application with six flat modules.
+APIWeave is a single-command terminal application with seven flat modules.
 `pyproject.toml` defines the setuptools build and `apiweave` console entry point;
 `apiweave.VERSION` supplies the distribution and application version:
 
@@ -1842,6 +1963,8 @@ APIWeave is a single-command terminal application with six flat modules.
   demo requests, snapshot export, and terminal rendering.
 - `openapi_reader.py` — offline OpenAPI 3.x reader with bounded parsing,
   filtering, and terminal-safe report rendering.
+- `openapi_generation.py` — strict local OpenAPI 3.0/3.1 parsing and offline
+  request construction for one explicitly selected operation.
 - `response_snapshot.py` — strict local JSON and snapshot validation, JSON
   Pointer navigation, bounded structural reading, and offline comparison of
   snapshots and plain JSON documents.
@@ -1902,6 +2025,19 @@ across stages, and structured functions with `try`/`except` error handling
 APIWeave does not retrieve the original school API flag.
 
 ## Changelog
+
+### v1.17.0 — OpenAPI-assisted Request Profiles
+
+- AW1620: Generate an `apiweave-request-v1` file offline from an explicit
+  `GET` or `HEAD` operation in local OpenAPI 3.0/3.1 JSON. Supply the base
+  URL and supported path and query values. Execute separately with `--profile`.
+- Validate effective operation security and supported scalar parameters.
+  Reject templated operations whose resulting path collides with a documented
+  concrete path. The source distribution includes the synthetic OpenAPI catalogue.
+- Publish generated profiles, snapshots, HTML exports and PokéAPI JSON
+  exports through held directory descriptors with an atomic no-overwrite link.
+  These outputs now require the supported Linux filesystems and directory
+  checks in [new-file publication requirements](#new-file-publication-requirements).
 
 ### v1.16.0 — Bounded API Pagination
 
@@ -2106,6 +2242,9 @@ APIWeave does not retrieve the original school API flag.
 
 ## Python compatibility
 
+- v1.17.0 passed 327 regression tests each on CPython 3.14.11 and CPython
+  3.12.15. Python 3.11.5 remains the declared minimum. Neither Python 3.11.5
+  nor Python 3.15.3 was runtime-tested for this release.
 - v1.16.0 passed 298 regression tests each on CPython 3.14.11 and CPython
   3.12.15 in separate dependency environments. Python 3.11.5 remains the
   declared minimum and was not runtime-tested for this release.

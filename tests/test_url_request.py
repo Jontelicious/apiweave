@@ -6,7 +6,6 @@ import socket
 import ssl
 import subprocess
 import sys
-import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from http.client import IncompleteRead, RemoteDisconnected
@@ -1210,6 +1209,21 @@ class URLRequestTests(unittest.TestCase):
             self.assertEqual(existing.read_text(encoding="utf-8"), "untouched")
             self.assertEqual(list(parent.iterdir()), [existing])
 
+    def test_save_response_publication_admission_follows_the_request(self):
+        with loopback_server() as (server, url), TemporaryDirectory() as directory:
+            parent = Path(directory)
+            saved = parent / "snapshot.json"
+            parent.chmod(0o777)
+            code, stdout, stderr = run_cli(
+                "--url", url, "--save-response", str(saved), "--show-body"
+            )
+            self.assertEqual(code, 1, stderr)
+            self.assertEqual(json.loads(stdout), {"value": "fixture-body-value"})
+            self.assertIn("must be sticky", " ".join(stderr.split()))
+            [(method, target, _, _)] = server.requests
+            self.assertEqual((method, target.path), ("GET", "/"))
+            self.assertEqual(list(parent.iterdir()), [])
+
     def test_save_response_rejects_ineligible_responses(self):
         # Exact decoded-body boundary of the 64 KiB snapshot limit.
         array_prefix = b"[" + b"0," * 32766
@@ -1532,8 +1546,8 @@ class URLRequestTests(unittest.TestCase):
             self.assertEqual(list(parent.iterdir()), [])
 
             # A failed link still removes the private temporary directory.
-            with patch.object(
-                Path, "hardlink_to", side_effect=OSError(errno.ENOSPC, "No space")
+            with patch(
+                "apiweave.os.link", side_effect=OSError(errno.ENOSPC, "No space")
             ):
                 code, stdout, stderr = run_cli(
                     "--url", url, "--save-response", str(parent / "snapshot.json")
@@ -1559,6 +1573,30 @@ class URLRequestTests(unittest.TestCase):
                 (parent / "snapshot.json").read_text(encoding="utf-8"), "other"
             )
             self.assertEqual([p.name for p in parent.iterdir()], ["snapshot.json"])
+
+    def test_snapshot_filesystem_admission_fails_after_request(self):
+        mounts = b"42 1 0:9 / / rw - nfs4 dev rw\n"
+        with loopback_server() as (server, url), TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshot.json"
+            original_open = Path.open
+
+            def open_path(candidate, *args, **kwargs):
+                if candidate == Path("/proc/self/mountinfo"):
+                    return BytesIO(mounts)
+                return original_open(candidate, *args, **kwargs)
+
+            with (
+                patch("apiweave.publication_mount_id", return_value=b"42"),
+                patch.object(Path, "open", autospec=True, side_effect=open_path),
+            ):
+                code, stdout, stderr = run_cli(
+                    "--url", url, "--save-response", str(path)
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("Root: object (1 field)", stdout)
+            self.assertIn("Publication requires a local Linux", stderr)
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(list(path.parent.iterdir()), [])
 
     def test_legacy_show_body_abbreviations_resolve_to_show_body(self):
         payload = b'{"value":"fixture-body-value"}'
@@ -3200,16 +3238,15 @@ class DiagnosticIsolationTests(unittest.TestCase):
     def test_snapshot_cleanup_warning_uses_invocation_sink(self):
         """AW1400: the cleanup warning honours the invocation diagnostic sink."""
 
-        class FailingCleanup(tempfile.TemporaryDirectory):
-            def cleanup(self):
-                raise OSError(errno.EACCES, "Permission denied")
-
         metadata = apiweave.ResponseMetadata(
             source="HTTP", method="GET", status=200, media_type="application/json"
         )
         with TemporaryDirectory() as directory:
             destination = Path(directory) / "snapshot.json"
-            with patch("apiweave.tempfile.TemporaryDirectory", FailingCleanup):
+            with patch(
+                "apiweave.os.rmdir",
+                side_effect=OSError(errno.EACCES, "Permission denied"),
+            ):
                 # A healthy sink: the cleanup warning is written and the
                 # publication stays successful.
                 healthy = apiweave.Diagnostics()

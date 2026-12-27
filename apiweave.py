@@ -1,15 +1,17 @@
 """Inspect local documents, send an HTTP request, or run PokéAPI."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
 import ssl
+import stat
 import sys
 import tempfile
 import time
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from http import HTTPStatus
@@ -43,6 +45,13 @@ from html_reader import (
 )
 from metadata_reader import PARSERS as METADATA_PARSERS
 from metadata_reader import MetadataError, inspect_metadata
+from openapi_generation import (
+    GENERATED_METHODS,
+    check_literal_segment,
+    construct_operation_path,
+    load_generation_spec,
+    path_segments,
+)
 from openapi_reader import (
     MAX_REPORT_BYTES,
     OpenAPIError,
@@ -52,7 +61,12 @@ from openapi_reader import (
     read_local_bytes,
 )
 from openapi_reader import text as safe_text
-from request_profiles import ProfileError, parse_request_profile
+from request_profiles import (
+    PROFILE_SCHEMA,
+    ProfileError,
+    decode_request_profile,
+    parse_request_profile,
+)
 from response_snapshot import (
     DEFAULT_MAX_ITEMS,
     MAX_SNAPSHOT_BYTES,
@@ -208,7 +222,7 @@ SENSITIVE_RESPONSE_HEADERS = {
     "www-authenticate",
 }
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 LAVENDER = "b4befe"
 BLUE = "89b4fa"
 MAUVE = "cba6f7"
@@ -715,32 +729,159 @@ def report_success(message, cached):
     report("[ OK ]", f"{message} ({source})", GREEN)
 
 
-def publish_new_file(path, text, *, mode=0o666, reporter=None):
-    directory = tempfile.TemporaryDirectory(dir=path.parent, prefix=".apiweave-")
+ANCHORED_PUBLICATION_SUPPORTED = (
+    sys.platform == "linux"
+    and all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "geteuid"))
+    and {os.open, os.mkdir, os.link, os.unlink, os.stat, os.rmdir} <= os.supports_dir_fd
+    and {os.link, os.stat} <= os.supports_follow_symlinks
+)
+# These Linux filesystems enforce VFS sticky-bit rules and POSIX mode/ACL masks.
+PUBLICATION_FILESYSTEMS = {b"ext4", b"btrfs", b"xfs", b"tmpfs"}
+
+
+class PublicationError(OSError):
+    """A publication admission failure safe to display to the user."""
+
+
+def publication_mount_id(directory_fd):
     try:
-        temporary = Path(directory.name) / "result.json"
-        with open(
-            temporary,
-            "x",
-            encoding="utf-8",
-            newline="\n",
-            opener=lambda filename, flags: os.open(filename, flags, mode),
-        ) as file:
-            file.write(text)
-        # Publish only the complete file, without replacing an existing path.
-        path.hardlink_to(temporary)
-    finally:
-        try:
-            directory.cleanup()
-        except OSError as error:
-            reason = "cleanup failed"
-            if error.errno is not None:
-                reason = os.strerror(error.errno)
-            (reporter or report)(
-                "[WARN]",
-                f"Could not clean up temporary files in {directory.name!a}: {reason}",
-                YELLOW,
+        with Path(f"/proc/self/fdinfo/{directory_fd}").open("rb") as info:
+            ids = [line for line in info if line.startswith(b"mnt_id:")]
+    except OSError:
+        ids = []
+    if len(ids) == 1 and (
+        match := re.fullmatch(rb"mnt_id:[ \t]*([1-9][0-9]*)\n", ids[0])
+    ):
+        return match[1]
+    raise PublicationError(errno.ENOTSUP, "Could not identify the publication mount.")
+
+
+def require_publication_filesystem(mount_id):
+    filesystem = None
+    try:
+        with Path("/proc/self/mountinfo").open("rb") as mounts:
+            for line in mounts:
+                entry, _, details = line.removesuffix(b"\n").partition(b" - ")
+                fields = entry.split(b" ")
+                if fields[0] != mount_id:
+                    continue
+                mount = details.split(b" ")
+                if (
+                    filesystem is not None
+                    or not line.endswith(b"\n")
+                    or len(fields) < 6
+                    or not all(fields)
+                    or not fields[1].isdigit()
+                    or not re.fullmatch(rb"[0-9]+:[0-9]+", fields[2])
+                    or not (fields[3].startswith(b"/") and fields[4].startswith(b"/"))
+                    or len(mount) != 3
+                    or not all(mount)
+                    or fields[5].partition(b",")[0] not in (b"ro", b"rw")
+                    or mount[2].partition(b",")[0] not in (b"ro", b"rw")
+                ):
+                    filesystem = None
+                    break
+                filesystem = mount[0]
+    except OSError:
+        filesystem = None
+    if filesystem is None:
+        raise PublicationError(
+            errno.ENOTSUP, "Could not identify the publication filesystem."
+        )
+    if filesystem not in PUBLICATION_FILESYSTEMS:
+        raise PublicationError(
+            errno.ENOTSUP,
+            "Publication requires a local Linux ext4, Btrfs, XFS or tmpfs filesystem.",
+        )
+
+
+def publish_new_file(path, text, *, mode=0o666, reporter=None):
+    if not ANCHORED_PUBLICATION_SUPPORTED:
+        raise PublicationError(
+            errno.ENOTSUP, "Publication requires Linux directory-descriptor operations."
+        )
+
+    with ExitStack() as descriptors:
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        descriptors.callback(os.close, parent_fd)
+        mount_id = publication_mount_id(parent_fd)
+        require_publication_filesystem(mount_id)
+        parent = os.fstat(parent_fd)
+        owner = os.geteuid()
+        # Cleanup by name requires other users to be unable to replace our directory.
+        if parent.st_uid not in (owner, 0) or (
+            parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX
+        ):
+            raise PublicationError(
+                errno.EACCES,
+                "The publication directory must be owned by this user or root "
+                "and must be sticky if group- or world-writable.",
             )
+
+        staging = ".apiweave-" + os.urandom(16).hex()
+        temporary = "result.json"
+        stage_info = None
+        created = False
+        try:
+            os.mkdir(staging, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            raise OSError(
+                errno.EAGAIN, "Could not reserve a staging directory."
+            ) from None
+        try:
+            stage_fd = os.open(
+                staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+            )
+            descriptors.callback(os.close, stage_fd)
+            # The held destination mount's admission also applies to staging.
+            if publication_mount_id(stage_fd) != mount_id:
+                raise PublicationError(
+                    errno.ENOTSUP, "The staging directory is on a different mount."
+                )
+            info = os.fstat(stage_fd)
+            if info.st_uid != owner or info.st_mode & 0o077:
+                raise PublicationError(
+                    errno.EACCES, "The staging directory is not private."
+                )
+            stage_info = info
+
+            def open_staged(filename, flags):
+                nonlocal created
+                fd = os.open(filename, flags, mode, dir_fd=stage_fd)
+                created = True
+                return fd
+
+            with open(
+                temporary, "x", encoding="utf-8", newline="\n", opener=open_staged
+            ) as file:
+                file.write(text)
+            # Linking through the held descriptors publishes the complete file or fails.
+            os.link(
+                temporary,
+                path.name,
+                src_dir_fd=stage_fd,
+                dst_dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
+        finally:
+            try:
+                if created:
+                    os.unlink(temporary, dir_fd=stage_fd)
+                if stage_info is None or not os.path.samestat(
+                    stage_info,
+                    os.stat(staging, dir_fd=parent_fd, follow_symlinks=False),
+                ):
+                    raise OSError("Staging directory could not be verified.")
+                os.rmdir(staging, dir_fd=parent_fd)
+            except OSError as error:
+                reason = "cleanup failed"
+                if error.errno is not None:
+                    reason = os.strerror(error.errno)
+                (reporter or report)(
+                    "[WARN]",
+                    f"Could not clean up temporary files in {str(path.parent / staging)!a}: {reason}",
+                    YELLOW,
+                )
 
 
 def save_result(path, species, tree):
@@ -864,6 +1005,116 @@ def run_openapi(path, method=None, path_filter=None):
         return 1
     print_offline_overview("OFFLINE OPENAPI INSPECTION", overview)
     return 0
+
+
+def generation_parameters(inputs, option):
+    values = {}
+    for index, entry in enumerate(inputs, start=1):
+        name, equals, value = entry.partition("=")
+        if not name or not equals:
+            raise ValueError(
+                f"{option} #{index} must be NAME=VALUE with a nonempty name."
+            )
+        if name in values:
+            raise ValueError(f"{option} #{index} repeats a parameter name.")
+        if credential_header_name(name):
+            raise ValueError(f"{option} #{index} uses a credential-like name.")
+        values[name] = value
+    return values
+
+
+def run_openapi_generation(parser, args):
+    singletons = (
+        "openapi",
+        "openapi_method",
+        "openapi_path",
+        "base_url",
+        "generate_profile",
+    )
+    if any(len(args.get(option, ())) != 1 for option in singletons):
+        parser.usage_error(
+            "Profile generation requires exactly one --openapi, --openapi-method, "
+            "--openapi-path, --base-url, and --generate-profile"
+        )
+    if args.keys() - set(singletons) - {"path_param", "param"}:
+        parser.usage_error(
+            "Profile generation accepts only OpenAPI selection and parameter options"
+        )
+
+    spec, method, documented_path, base_url, destination = (
+        args[option][0] for option in singletons
+    )
+    if not method.isascii() or method.upper() not in GENERATED_METHODS:
+        parser.usage_error("Profile generation requires --openapi-method GET or HEAD")
+    method = method.upper()
+    try:
+        if "?" in base_url:
+            raise ValueError("--base-url must not contain a query string.")
+        target, _ = url_request_target(base_url, (), url_option="--base-url")
+        for segment in path_segments(target.path or "/"):
+            check_literal_segment(segment)
+        path_values = generation_parameters(args.get("path_param", ()), "--path-param")
+        query_values = generation_parameters(args.get("param", ()), "--param")
+    except ValueError as error:
+        parser.usage_error(str(error))
+
+    diagnostics = Diagnostics()
+    try:
+        document = load_generation_spec(spec)
+        base = base_url.rstrip("/")
+        path = construct_operation_path(
+            document,
+            method,
+            documented_path,
+            path_values,
+            query_values,
+            limit=MAX_URL_BYTES - len(base),
+        )
+        request = {
+            "method": method,
+            "url": base + path,
+            "params": list(query_values.items()),
+        }
+        output = (
+            json.dumps({"schema": PROFILE_SCHEMA, "request": request}, indent=2) + "\n"
+        )
+        profile = decode_request_profile(
+            output.encode("ascii"),
+            url_methods=URL_METHODS,
+            json_body_methods=JSON_BODY_METHODS,
+        )
+        url_request_target(
+            profile.url,
+            [f"{name}={value}" for name, value in profile.params],
+            url_option="Profile request url",
+            param_option="Profile parameter",
+        )
+        message = new_file_destination_error(destination)
+        if message is not None:
+            raise ValueError(message)
+        publish_new_file(destination, output, mode=0o600, reporter=diagnostics.write)
+    except ValueError as error:
+        message = str(error)
+    except FileExistsError:
+        message = "The destination already exists."
+    except PublicationError as error:
+        message = error.strerror
+    except OSError:
+        message = "Check directory permissions and filesystem hard-link support."
+    else:
+        return (
+            0
+            if diagnostics.write(
+                "[ OK ]",
+                "Created a local request profile. No requests were sent.",
+                GREEN,
+            )
+            else 1
+        )
+    diagnostics.write(
+        "[ERROR]", f"Could not generate the request profile: {message}", RED
+    )
+    return 1
 
 
 def run_metadata(kind, path):
@@ -1187,6 +1438,8 @@ def save_response_snapshot(path, operation, metadata, data, reporter=None):
         message = str(error)
     except FileExistsError:
         message = "The destination already exists."
+    except PublicationError as error:
+        message = error.strerror
     except OSError:
         message = "Check directory permissions and filesystem hard-link support."
     except (ValueError, RecursionError):
@@ -3242,6 +3495,38 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Show only operations on this exact path (requires --openapi)",
     )
+    generation_group = parser.add_argument_group(
+        "Offline OpenAPI profile generation",
+        "Generation accepts local OpenAPI 3.0 or 3.1 JSON. Use --openapi-method "
+        "GET or HEAD, --openapi-path with the exact documented path, and --base-url. "
+        "Supply all required path/query parameters. Supports simple path and form "
+        "query serialization for strings, integers, and booleans. No authentication, "
+        "request bodies, reference resolution, or full JSON Schema validation. "
+        "Generation sends no requests. Inspect the new profile before running it "
+        "separately with --profile.",
+    )
+    generation_group.add_argument(
+        "--generate-profile",
+        action="append",
+        type=file_path,
+        metavar="FILE",
+        default=argparse.SUPPRESS,
+        help="Create a new request profile offline (requires --openapi; never overwrites)",
+    )
+    generation_group.add_argument(
+        "--base-url",
+        action="append",
+        metavar="URL",
+        default=argparse.SUPPRESS,
+        help="Explicit HTTP(S) base URL, optionally with a fixed base path (generation only)",
+    )
+    generation_group.add_argument(
+        "--path-param",
+        action="append",
+        metavar="NAME=VALUE",
+        default=argparse.SUPPRESS,
+        help="Fill a whole path segment with URI-unreserved ASCII (generation only; repeatable)",
+    )
     request_group = parser.add_argument_group("Demo request options")
     request_group.add_argument(
         "--param",
@@ -3249,7 +3534,8 @@ def main(argv=None):
         action="append",
         metavar="KEY=VALUE",
         default=argparse.SUPPRESS,
-        help="Add a query parameter with --url or --request postman-echo (repeatable)",
+        help="Add a query parameter with --url, --request postman-echo, "
+        "or --generate-profile (repeatable)",
     )
     # Keep the established --param prefix that --paginate would make ambiguous.
     request_group.add_argument(
@@ -3449,6 +3735,10 @@ def main(argv=None):
             parser.usage_error("--version cannot be combined with other options")
         print(f"APIWeave {VERSION}")
         return 0
+    if "generate_profile" in args:
+        return run_openapi_generation(parser, args)
+    if {"base_url", "path_param"} & args.keys():
+        parser.usage_error("--base-url and --path-param require --generate-profile")
     if "url" in args:
         return run_url_mode(parser, args)
     if "profile" in args:

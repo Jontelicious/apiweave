@@ -17,6 +17,7 @@ py-modules = [
     "apiweave",
     "html_reader",
     "metadata_reader",
+    "openapi_generation",
     "openapi_reader",
     "request_profiles",
     "response_snapshot",
