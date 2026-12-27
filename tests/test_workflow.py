@@ -64,6 +64,9 @@ class WorkflowModeTests(unittest.TestCase):
             # reports its request and inspection lines, and rendering stays
             # structural (values stay off stdout).
             self.assertEqual(stderr.count("APIWeave v"), 1)
+            self.assertIn(f"[STEP 1/2] alpha\n[REQUEST] GET {url}\n", stderr)
+            self.assertIn(f"[STEP 2/2] beta\n[REQUEST] GET {url}\n", stderr)
+            self.assertNotIn("[BIND]", stderr)
             self.assertIn("Step 1/2 'alpha' completed", stderr)
             self.assertIn("Step 2/2 'beta' completed", stderr)
             self.assertIn("Root: object (1 field)", stdout)
@@ -100,6 +103,22 @@ class WorkflowModeTests(unittest.TestCase):
             self.assertEqual(server.requests, [])
             self.assertEqual(stdout.getvalue(), "")
 
+            for fail_after in (2, 4):
+                with self.subTest(fail_after=fail_after):
+                    stderr = LimitedStream(fail_after=fail_after)
+                    with (
+                        redirect_stdout(StringIO()) as stdout,
+                        patch("sys.stderr", stderr),
+                    ):
+                        code = apiweave.main(("--workflow", workflow))
+                    self.assertEqual(code, 1)
+                    self.assertEqual(server.requests, [])
+                    self.assertEqual(stderr.writes, fail_after + 1)
+                    self.assertIn(
+                        "2 steps | 0 completed | 1 failed | 1 unexecuted",
+                        stdout.getvalue(),
+                    )
+
     def test_mid_workflow_diagnostic_failure_stops_later_requests(self):
         """R4: once stderr fails, later steps stay unexecuted and unsent."""
         with (
@@ -107,7 +126,7 @@ class WorkflowModeTests(unittest.TestCase):
             loopback_server() as (server, url),
         ):
             workflow = self.write_workflow(directory, url)
-            stderr = LimitedStream(fail_after=4)
+            stderr = LimitedStream(fail_after=6)
             with redirect_stdout(StringIO()) as stdout, patch("sys.stderr", stderr):
                 code = apiweave.main(("--workflow", workflow))
             # The completed step keeps its outcome; the diagnostic stream
@@ -117,9 +136,9 @@ class WorkflowModeTests(unittest.TestCase):
             self.assertIn(
                 "2 steps | 1 completed | 0 failed | 1 unexecuted", stdout.getvalue()
             )
-            # Banner (2) + step REQUEST (2) succeeded, the first INSPECT
+            # Banner, STEP, and REQUEST (2 writes each) succeeded. The first INSPECT
             # failed once, and no later write touched the broken stream.
-            self.assertEqual(stderr.writes, 5)
+            self.assertEqual(stderr.writes, 7)
 
     def test_fail_fast_stops_after_the_first_failure(self):
         with (
@@ -235,6 +254,36 @@ class WorkflowModeTests(unittest.TestCase):
             self.assertIn("exceeds the 1 MiB limit", stderr)
             self.assertNotIn("invalid or unsupported JSON", stderr)
 
+    def test_display_limits_do_not_hide_malformed_json_in_omitted_entry(self):
+        with TemporaryDirectory() as directory, loopback_server() as (server, url):
+            workflow = self.write_workflow(
+                directory, url + "/users", second_url=url + "/posts"
+            )
+            args = ("--workflow", workflow, "--depth", "1", "--max-items", "1")
+            set_json_response(server, "/users", [{"id": 42}, {"hidden": {"id": 43}}])
+            code, stdout, stderr = run_cli(*args)
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("item limit; 1 item not shown", stdout)
+
+            server.requests.clear()
+            server.raw_responses["/users"] = server.raw_responses["/users"].replace(
+                b'"id": 43', b'"id":'
+            )
+            code, stdout, stderr = run_cli(*args)
+            self.assertEqual(code, 1)
+            self.assertIn("200 OK", stderr)
+            self.assertIn(
+                "Step 1/2 'alpha' failed: Response contained invalid or unsupported JSON.",
+                stderr,
+            )
+            self.assertEqual(
+                stdout,
+                "WORKFLOW SUMMARY | 2 steps | 0 completed | 1 failed | 1 unexecuted\n",
+            )
+            self.assertEqual(
+                [request[1].path for request in server.requests], ["/users"]
+            )
+
     def test_output_write_failure_stops_the_workflow_in_a_controlled_way(self):
         """R1-04: the workflow reports a presentation failure, exit nonzero."""
         with (
@@ -271,8 +320,9 @@ class WorkflowModeTests(unittest.TestCase):
     def test_shared_options_use_the_established_bounds(self):
         with (
             TemporaryDirectory() as directory,
+            loopback_server() as (server, url),
         ):
-            workflow = self.write_workflow(directory, "http://127.0.0.1:1/")
+            workflow = self.write_workflow(directory, url)
             for args, message in (
                 (("--timeout", "0"), "--timeout must be between 0.1 and 60 seconds"),
                 (("--timeout", "61"), "--timeout must be between 0.1 and 60 seconds"),
@@ -285,7 +335,14 @@ class WorkflowModeTests(unittest.TestCase):
                     "--max-response-size must be between 1 and 16 MiB",
                 ),
                 (("--timeout", "1", "--timeout", "2"), "only once"),
+                (("--depth", "-1"), "--depth must be between 0 and 10"),
+                (("--depth", "11"), "--depth must be between 0 and 10"),
+                (("--max-items", "0"), "--max-items must be between 1 and 1000"),
+                (("--max-items", "1001"), "--max-items must be between 1 and 1000"),
+                (("--depth", "0", "--depth", "1"), "only once"),
+                (("--max-items", "1", "--max-items", "2"), "only once"),
                 (("--show-body",), "--workflow accepts only"),
+                (("--show-headers",), "--workflow accepts only"),
                 (("--save-response", "out.json"), "--workflow accepts only"),
                 (("--json-path", "/a"), "--workflow accepts only"),
                 (("--ca-bundle", "ca.pem"), "--workflow accepts only"),
@@ -294,6 +351,7 @@ class WorkflowModeTests(unittest.TestCase):
                     code, _stdout, stderr = run_cli("--workflow", workflow, *args)
                     self.assertEqual((code, _stdout), (2, ""))
                     self.assertIn(message, stderr)
+                    self.assertEqual(server.requests, [])
             # --workflow is a mode and cannot combine with other modes.
             code, _stdout, stderr = run_cli(
                 "--url", "http://127.0.0.1:1/", "--workflow", workflow
@@ -636,7 +694,70 @@ class DependentWorkflowTests(unittest.TestCase):
             for text in (stdout, stderr):
                 self.assertNotIn("fixture-value", text)
                 self.assertNotIn(probe.query, text)
+            self.assertNotIn("/fixed/%2F", stderr)
+            self.assertNotIn("?filter=", stderr)
+            self.assertEqual(
+                [line for line in stderr.splitlines() if line.startswith("[BIND]")],
+                [
+                    "[BIND] users -> probe | 2 values resolved",
+                    "[BIND] label -> probe | 1 value resolved",
+                    "[BIND] label -> tail | 1 value resolved",
+                ],
+            )
+            self.assertLess(
+                stderr.index("[BIND] label -> tail"), stderr.index("[STEP 3/4]")
+            )
             self.assertIn("4 steps | 4 completed | 0 failed | 0 unexecuted", stdout)
+
+    def test_display_limits_apply_to_both_schemas_without_changing_requests(self):
+        with loopback_server() as (server, url):
+            payload = [{"details": {"id": index}} for index in range(12)]
+            set_json_response(server, "/users", payload)
+            set_json_response(server, "/posts", payload)
+            for schema in ("apiweave-workflow-v1", "apiweave-workflow-v2"):
+                with self.subTest(schema=schema):
+                    steps = self.steps(url, "users", "posts")
+                    query = ""
+                    if schema == "apiweave-workflow-v2":
+                        steps[1]["query_from"] = [
+                            {
+                                "name": "userId",
+                                "step": "users",
+                                "pointer": "/11/details/id",
+                            }
+                        ]
+                        query = "userId=11"
+                    workflow = self.write_workflow(steps, schema=schema)
+                    reports = []
+                    for args in (
+                        (),
+                        ("--depth", "2", "--max-items", "10"),
+                        ("--depth", "1", "--max-items", "1"),
+                        ("--depth", "0"),
+                        ("--depth", "10", "--max-items", "1000"),
+                    ):
+                        server.requests.clear()
+                        code, stdout, stderr = run_cli("--workflow", workflow, *args)
+                        self.assertEqual(code, 0, stderr)
+                        self.assertEqual(
+                            [
+                                (method, target.path, target.query)
+                                for method, target, _, _ in server.requests
+                            ],
+                            [("GET", "/users", ""), ("GET", "/posts", query)],
+                        )
+                        reports.append(stdout)
+                    default, explicit_defaults, limited, root_only, expanded = reports
+                    self.assertEqual(default, explicit_defaults)
+                    self.assertEqual(default.count("item limit; 2 items not shown"), 2)
+                    self.assertEqual(limited.count("item limit; 11 items not shown"), 2)
+                    self.assertEqual(limited.count("depth limit; 1 child not shown"), 2)
+                    self.assertEqual(
+                        root_only.count("depth limit; 12 children not shown"), 2
+                    )
+                    self.assertNotIn('"/0"', root_only)
+                    self.assertNotIn('"/11/details/id"', limited)
+                    self.assertEqual(expanded.count('"/11/details/id": number'), 2)
 
     def test_v2_without_bindings_and_v1_strict_schema(self):
         with loopback_server() as (server, url):
@@ -762,6 +883,7 @@ class DependentWorkflowTests(unittest.TestCase):
                     self.assertIn(message, stderr)
                     self.assertIn("200 OK", stderr)
                     self.assertNotIn("transport", stderr)
+                    self.assertNotIn("[BIND]", stderr)
                     if document is not None:
                         self.assertIn("Root: object", stdout)
                     self.assertNotIn("fixture-sensitive", stdout + stderr)
@@ -791,30 +913,55 @@ class DependentWorkflowTests(unittest.TestCase):
                 [request[1].path for request in server.requests], ["/users"]
             )
 
+    def test_source_failure_reports_no_partial_binding_success(self):
+        with loopback_server() as (server, url):
+            steps = self.steps(url, "users", "posts", "tail")
+            steps[1]["query_from"] = [
+                {"name": "id", "step": "users", "pointer": "/value"}
+            ]
+            steps[2]["query_from"] = [
+                {"name": "id", "step": "users", "pointer": "/missing"}
+            ]
+            code, stdout, stderr = run_cli("--workflow", self.write_workflow(steps))
+            self.assertEqual(code, 1)
+            self.assertIn("Step 1/3 'users' failed: Workflow binding failed:", stderr)
+            self.assertNotIn("[BIND]", stderr)
+            self.assertIn("3 steps | 0 completed | 1 failed | 2 unexecuted", stdout)
+            self.assertEqual(
+                [request[1].path for request in server.requests], ["/users"]
+            )
+
     def test_diagnostic_failure_does_not_retry_or_send_bound_request(self):
         with loopback_server() as (server, url):
             steps = self.steps(url, "users", "posts")
             steps[1]["query_from"] = [
                 {"name": "id", "step": "users", "pointer": "/value"}
             ]
-            stderr = LimitedStream(fail_after=4)
-            with (
-                redirect_stdout(StringIO()) as stdout,
-                patch("sys.stderr", stderr),
-                patch("apiweave.os.dup2") as dup2,
-            ):
-                code = apiweave.main(("--workflow", self.write_workflow(steps)))
-                stdout.write("caller still owns this stream")
-            self.assertEqual(code, 1)
-            self.assertEqual(stderr.writes, 5)
-            dup2.assert_not_called()
-            self.assertEqual(
-                [request[1].path for request in server.requests], ["/users"]
-            )
-            self.assertIn(
-                "2 steps | 1 completed | 0 failed | 1 unexecuted", stdout.getvalue()
-            )
-            self.assertTrue(stdout.getvalue().endswith("caller still owns this stream"))
+            workflow = self.write_workflow(steps)
+            for fail_after, label in ((6, "INSPECT"), (8, "BIND")):
+                with self.subTest(diagnostic=label):
+                    server.requests.clear()
+                    stderr = LimitedStream(fail_after=fail_after)
+                    with (
+                        redirect_stdout(StringIO()) as stdout,
+                        patch("sys.stderr", stderr),
+                        patch("apiweave.os.dup2") as dup2,
+                    ):
+                        code = apiweave.main(("--workflow", workflow))
+                        stdout.write("caller still owns this stream")
+                    self.assertEqual(code, 1)
+                    self.assertEqual(stderr.writes, fail_after + 1)
+                    dup2.assert_not_called()
+                    self.assertEqual(
+                        [request[1].path for request in server.requests], ["/users"]
+                    )
+                    self.assertIn(
+                        "2 steps | 1 completed | 0 failed | 1 unexecuted",
+                        stdout.getvalue(),
+                    )
+                    self.assertTrue(
+                        stdout.getvalue().endswith("caller still owns this stream")
+                    )
 
 
 class WorkflowFileTests(unittest.TestCase):

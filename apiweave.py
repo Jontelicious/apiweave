@@ -70,6 +70,7 @@ from response_snapshot import (
     load_json,
     load_snapshot,
     parse_pointer,
+    plural,
     resolve_pointer,
     snapshot_report,
 )
@@ -1995,6 +1996,17 @@ def run_url_request(
     return 0 if result.successful and diagnostics_ok else 1
 
 
+def request_display_limits(parser, args):
+    """Validate depth and item limits after checking for repeated options."""
+    depth = args.get("depth", (None,))[0]
+    if depth is not None and not 0 <= depth <= 10:
+        parser.usage_error("--depth must be between 0 and 10")
+    max_items = args.get("max_items", (None,))[0]
+    if max_items is not None and not 1 <= max_items <= MAX_DISPLAY_ITEMS:
+        parser.usage_error(f"--max-items must be between 1 and {MAX_DISPLAY_ITEMS}")
+    return depth, max_items
+
+
 def validate_shared_request_options(parser, args, mode_option, extra_singles, method):
     """Validate the request options shared by --url and --profile.
 
@@ -2056,20 +2068,13 @@ def validate_shared_request_options(parser, args, mode_option, extra_singles, me
         parser.usage_error(
             f"--max-response-size must be between 1 and {MAX_RESPONSE_MIB} MiB"
         )
-    json_path, depth, max_items = None, None, None
+    json_path = None
     if args.get("json_path"):
         try:
             json_path = parse_pointer(args["json_path"][0])
         except SnapshotError as error:
             parser.usage_error(str(error))
-    if args.get("depth"):
-        depth = args["depth"][0]
-        if not 0 <= depth <= 10:
-            parser.usage_error("--depth must be between 0 and 10")
-    if args.get("max_items"):
-        max_items = args["max_items"][0]
-        if not 1 <= max_items <= MAX_DISPLAY_ITEMS:
-            parser.usage_error(f"--max-items must be between 1 and {MAX_DISPLAY_ITEMS}")
+    depth, max_items = request_display_limits(parser, args)
     return (
         headers_only,
         timeout,
@@ -2524,7 +2529,18 @@ def workflow_query_value(result, pointer):
     return value
 
 
-def run_workflow_step(step, *, diag, timeout, max_response_bytes, extractions, pending):
+def run_workflow_step(
+    step,
+    *,
+    step_label,
+    diag,
+    timeout,
+    max_response_bytes,
+    depth,
+    max_items,
+    extractions,
+    pending,
+):
     """Execute one prepared step; return its outcome message and reporter.
 
     The message is None exactly when the step succeeded. reason_reported is
@@ -2549,7 +2565,7 @@ def run_workflow_step(step, *, diag, timeout, max_response_bytes, extractions, p
             )
         except ValueError as error:
             return f"Workflow binding failed: {error}", False, diag.ok
-    if not diag.write(
+    if not diag.write(step_label, step.id, LAVENDER) or not diag.write(
         "[REQUEST]",
         f"{step.method} {step.target.scheme}://{step.target.netloc}",
         LAVENDER,
@@ -2590,6 +2606,8 @@ def run_workflow_step(step, *, diag, timeout, max_response_bytes, extractions, p
             result.body,
             result.metadata.media_type,
             False,
+            depth=depth,
+            max_items=max_items,
             document=result.data if result.has_json else NOT_INGESTED,
         )
     except ResponseError as error:
@@ -2598,18 +2616,28 @@ def run_workflow_step(step, *, diag, timeout, max_response_bytes, extractions, p
         # A failed stdout write is a presentation failure; it is never
         # classified as an HTTP transport or validation outcome.
         return output_failure_message(error), False, diag.ok
+    resolved = {}
     try:
         for pointer, destination, name in extractions:
             pending.setdefault(destination, {})[name] = workflow_query_value(
                 result, pointer
             )
+            resolved[destination] = resolved.get(destination, 0) + 1
     except (WorkflowError, SnapshotError) as error:
         return f"Workflow binding failed: {error}", False, diag.ok
+    # Report only after all bindings required from this source have succeeded.
+    for destination, count in resolved.items():
+        if not diag.write(
+            "[BIND]",
+            f"{step.id} -> {destination} | {count} {plural(count, 'value')} resolved",
+            BLUE,
+        ):
+            break
     return None, False, diag.ok
 
 
 def run_workflow_mode(parser, args):
-    """Execute a validated workflow: exactly one request per step, in order.
+    """Execute a validated workflow: at most one request per step, in order.
 
     Static step configuration is validated before the first request.
     Execution resolves bindings and stops at the first failure. The banner
@@ -2617,10 +2645,14 @@ def run_workflow_mode(parser, args):
     """
     if len(args["workflow"]) != 1:
         parser.usage_error("--workflow may be specified only once")
-    if args.keys() - {"workflow", "timeout", "max_response_size"}:
-        parser.usage_error("--workflow accepts only --timeout and --max-response-size")
+    if args.keys() - {"workflow", "timeout", "max_response_size", "depth", "max_items"}:
+        parser.usage_error(
+            "--workflow accepts only --timeout, --max-response-size, --depth, and --max-items"
+        )
     if len(args.get("timeout", ())) > 1 or len(args.get("max_response_size", ())) > 1:
         parser.usage_error("Specify --timeout and --max-response-size only once")
+    if len(args.get("depth", ())) > 1 or len(args.get("max_items", ())) > 1:
+        parser.usage_error("Specify --depth and --max-items only once")
     timeout = args.get("timeout", (REQUEST_TIMEOUT,))[0]
     if not 0.1 <= timeout <= 60:
         parser.usage_error("--timeout must be between 0.1 and 60 seconds")
@@ -2629,6 +2661,7 @@ def run_workflow_mode(parser, args):
         parser.usage_error(
             f"--max-response-size must be between 1 and {MAX_RESPONSE_MIB} MiB"
         )
+    depth, max_items = request_display_limits(parser, args)
     try:
         steps, extractions = parse_workflow(args["workflow"][0])
     except WorkflowError as error:
@@ -2653,9 +2686,12 @@ def run_workflow_mode(parser, args):
             break
         message, reason_reported, _step_diagnostics = run_workflow_step(
             step,
+            step_label=f"[STEP {index}/{total}]",
             diag=diag,
             timeout=timeout,
             max_response_bytes=max_response_mib * MIB,
+            depth=depth,
+            max_items=max_items,
             extractions=extractions.get(step.id, ()),
             pending=pending,
         )
@@ -2700,6 +2736,7 @@ def main(argv=None):
             "  apiweave --url http://127.0.0.1:8080/items --param page=1\n"
             "  apiweave --profile examples/request-pikachu.json\n"
             "  apiweave --workflow examples/workflow-pokemon.json\n"
+            "  apiweave --workflow examples/workflow-user-posts.json --depth 1 --max-items 3\n"
             "  apiweave --limit 2  # Network-active PokéAPI workflow\n"
             "From the checkout, use python apiweave.py in place of apiweave."
         ),
@@ -2792,8 +2829,10 @@ def main(argv=None):
         "1024 UTF-8 bytes or signed 64-bit integers. Values stay in memory "
         "and append as encoded query parameters without replacing existing "
         "entries. Bind only data intended for the destination. Dynamic "
-        "destinations and credentials are unsupported. Stops on failure; accepts --timeout "
-        "and --max-response-size",
+        "destinations and credentials are unsupported. Reports step IDs and "
+        "value-free binding progress. Stops on failure. Accepts --timeout, "
+        "--max-response-size, --depth, and --max-items; display limits apply "
+        "to each JSON response without affecting bindings",
     )
     modes.add_argument(
         "--read-json",
@@ -2880,7 +2919,7 @@ def main(argv=None):
         metavar="N",
         default=argparse.SUPPRESS,
         help="Structural display depth, 0-10; selected root is 0 (default: 2; "
-        "requires --read-json, --read-response, --url, or --profile)",
+        "requires --read-json, --read-response, --url, --profile, or --workflow)",
     )
     json_group.add_argument(
         "--max-items",
@@ -2890,7 +2929,7 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help=f"Array entries shown per array, 1-{MAX_DISPLAY_ITEMS} "
         f"(default: {DEFAULT_MAX_ITEMS}; requires --url, --profile, "
-        "--read-json, or --read-response)",
+        "--read-json, --read-response, or --workflow)",
     )
     html_group = parser.add_argument_group("HTML extraction and export")
     html_group.add_argument(
@@ -3259,7 +3298,7 @@ def main(argv=None):
     # Pointer selection and display limits have different eligibility contracts.
     if depths and not (read_json or read_response):
         parser.usage_error(
-            "--depth requires --read-json, --read-response, --url, or --profile"
+            "--depth requires --read-json, --read-response, --url, --profile, or --workflow"
         )
     if json_paths and not (read_json or read_response or compare_json):
         parser.usage_error(
@@ -3267,7 +3306,7 @@ def main(argv=None):
         )
     if max_items_values and not (read_json or read_response):
         parser.usage_error(
-            "--max-items requires --url, --profile, --read-json, or --read-response"
+            "--max-items requires --url, --profile, --read-json, --read-response, or --workflow"
         )
     if len(json_paths) > 1 or len(depths) > 1 or len(max_items_values) > 1:
         parser.usage_error("Specify each JSON navigation option only once")

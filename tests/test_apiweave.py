@@ -2354,7 +2354,7 @@ class JsonComparisonTests(unittest.TestCase):
         for text in (
             "--compare-json BEFORE AFTER",
             "requires --read-json, --read-response, --compare-json, --url, or --profile",
-            "requires --read-json, --read-response, --url, or --profile",
+            "requires --read-json, --read-response, --url, --profile, or --workflow",
             "--max-items N",
         ):
             # Help wrapping can split a phrase across lines; compare on one line.

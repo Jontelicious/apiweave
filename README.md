@@ -121,8 +121,8 @@ arguments, APIWeave processes only the first species.
   general-purpose request path, its protections, and its output controls.
 - Bounded sequential workflows with `--workflow`: run one to eight validated
   `apiweave-request-v1` profiles in declared order against one shared origin,
-  with optional V2 bindings from earlier JSON responses, fail-fast execution,
-  and a final step summary.
+  with optional V2 bindings from earlier JSON responses, structural display
+  limits, fail-fast execution, and a final step summary.
 - Response output control with `--url` and `--profile`: `--headers-only` for
   header-only display, and `--json-path`, `--depth` and `--max-items` for JSON
   display control, shared with offline JSON inspection.
@@ -290,11 +290,11 @@ python apiweave.py --help
   `--compare-json`, `--url`, or `--profile`.
   An explicitly supplied empty pointer (`--json-path ''`) selects the root.
 - `--depth N`: limit structural display nesting to `0–10`, default `2`.
-  Requires `--read-json`, `--read-response`, `--url`, or `--profile`. The
+  Requires `--read-json`, `--read-response`, `--url`, `--profile`, or `--workflow`. The
   selected root is depth `0`. Affects structural rendering only; cannot be
   combined with `--show-body`.
 - `--max-items N`: limit array entries shown per array, `1–1000`, default `10`.
-  Requires `--url`, `--profile`, `--read-json`, or `--read-response`. Affects
+  Requires `--url`, `--profile`, `--read-json`, `--read-response`, or `--workflow`. Affects
   structural rendering only; cannot be combined with `--show-body`. Neither
   `--depth` nor `--max-items` rejects non-JSON responses; only JSON Pointer
   navigation requires a JSON response.
@@ -914,32 +914,55 @@ The HTTP outcome and rendered output are preserved. Before sending a
 dependent request, V2 checks the complete encoded request target. If it
 exceeds 8 KiB, the destination step fails with exit `1` and sends no request.
 
-Each request prints the established request and inspection metadata plus a
-bounded structural JSON report when validated JSON is available. The banner
-is rendered once for the whole workflow.
-Execution stops at the first failure, and the final `WORKFLOW SUMMARY` line
-reports completed, failed, and unexecuted steps. A workflow with at least one
-failed or unexecuted step exits nonzero; only a fully completed workflow
+The banner appears once. Before each request, `[STEP 1/2] users` identifies
+the step and `[REQUEST]` shows only the method and origin. Each response
+includes inspection metadata and a bounded structural report when JSON is
+available. After all required values for a V2 source step resolve, `[BIND]`
+reports the source ID, destination ID, and value count once per destination:
+`[BIND] users -> posts | 1 value resolved`. These diagnostics omit request paths,
+query strings, parameter names, pointers, bound values, headers, and credentials.
+
+Execution stops at the first failure. After a successful banner write, the
+final `WORKFLOW SUMMARY` reports completed, failed, and unexecuted steps
+if the summary write to stdout succeeds. Only a fully successful workflow
 exits `0`. The workflow determines step outcomes from the structured HTTP
 result, applicable response validation, required value extraction and binding
 validation, final destination request-target validation, and completion of
 required presentation. It never parses terminal output. A source step can fail
 binding validation after a successful HTTP response. A destination step can
 fail request-target validation before it sends a request. A failed stdout
-write is a presentation failure and ends the run with a nonzero exit status.
-Once a diagnostic write to stderr fails, no later request is sent: the completed
-step keeps its outcome and the remaining steps are reported as unexecuted.
+write is a presentation failure and ends the run with exit `1`.
+
+If the banner write fails, the workflow exits `1` before any request and
+prints no summary. If a `[STEP]` or `[REQUEST]` announcement fails, the
+attempted step counts as failed and sends no request. If a diagnostic fails
+after a request has run, the step keeps its outcome. Either failure exits
+`1` and leaves later steps unexecuted.
 
 ### Supported options and methods
 
 Workflow steps support `GET` and `HEAD` profiles only. `--workflow` accepts
-only `--timeout` (0.1–60 seconds) and `--max-response-size` (1–16 MiB),
-which apply to every step under their existing bounds; the socket-operation
-timeout is per operation, not a total workflow deadline. Custom workflow CA
-bundles, display selection options, snapshot saving, and forwarding of
-headers or credentials between steps are not supported. `--workflow` is one
-of the mutually exclusive modes and cannot be combined with other modes or
-request options; conflicts exit `2` before any network activity.
+`--timeout` (0.1–60 seconds) and `--max-response-size` (1–16 MiB) for every
+step, plus two structural display options for both V1 and V2:
+
+- `--depth N`: `0–10`, default `2`. Depth `0` shows the root without its children.
+- `--max-items N`: `1–1000`, default `10` entries per displayed array.
+
+These controls apply to every applicable JSON response and preserve the
+existing report-size and truncation safeguards. V2 bindings still use the
+complete validated JSON, including values omitted from the report. Request
+execution and response validation remain unchanged.
+
+```bash
+apiweave --workflow examples/workflow-user-posts.json --max-items 3
+apiweave --workflow examples/workflow-user-posts.json --depth 1 --max-items 3
+```
+
+Specify each option at most once. Invalid values, repeated options, and
+conflicting modes exit `2` before network activity. The timeout applies per
+socket operation. Workflows do not support custom CA bundles, JSON Pointer
+display selection (`--json-path`), raw body or header display, snapshot
+saving, or forwarding headers or credentials between steps.
 
 A step succeeds when its HTTP status is 2xx, its bounded response ingestion
 completes, and any applicable response validation succeeds. Valid HTML,
@@ -1358,11 +1381,9 @@ have different markers. No input is changed; no cache, export or network
 request is made. These bounds are not comprehensive CPU or memory guarantees.
 
 Each option may appear once. `--json-path` requires `--read-json`,
-`--read-response`, `--compare-json`, `--url`, or `--profile`; `--depth`
-requires `--read-json`, `--read-response`, `--url`, or `--profile`;
-`--max-items` requires `--url`, `--profile`, `--read-json`, or
-`--read-response`; other modes and request, PokéAPI or
-export options cannot be combined with them. Invalid combinations, malformed
+`--read-response`, `--compare-json`, `--url`, or `--profile`. Both `--depth`
+and `--max-items` require `--read-json`, `--read-response`, `--url`,
+`--profile`, or `--workflow`. Invalid combinations, malformed
 pointer syntax, invalid depth and invalid item counts exit `2` before input
 is read. Invalid documents or unresolved pointers exit `1` without partial
 stdout. Successful inspections, including depth-limited, item-limited or
