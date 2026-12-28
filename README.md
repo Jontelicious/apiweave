@@ -6,27 +6,22 @@
 
 **Request. Inspect. Analyze.**
 
-APIWeave is a general-purpose terminal toolkit for authorized HTTP and HTTPS
-requests, dependent API workflows, bounded cursor and offset pagination, response
-inspection, and offline analysis of JSON, OpenAPI, HTML, and website metadata.
+APIWeave is a general-purpose terminal toolkit for making authorized HTTP and
+HTTPS requests, inspecting responses, and analyzing local JSON, OpenAPI, HTML,
+and website metadata offline. Save requests as profiles, then reuse them in
+sequential workflows or bounded pagination.
 
-**Latest release:** [v1.18.0 — Bounded Offset Pagination](https://github.com/Jontelicious/apiweave/releases/tag/v1.18.0)
+**Current stable release:** [v1.18.0 — Bounded Offset Pagination](https://github.com/Jontelicious/apiweave/releases/tag/v1.18.0)
 
 [Quick Start](#quick-start) · [Features](#features) · [Command reference](#usage) · [Workflows](#sequential-workflows) · [Releases](https://github.com/Jontelicious/apiweave/releases)
 
-The cover is illustrative artwork; the terminal banner below shows the application.
-
-**File publication compatibility change in v1.17.0:** Generated profiles,
-response snapshots, HTML exports and PokéAPI JSON exports now require a
-supported Linux ext4, Btrfs, XFS or tmpfs destination. See the
-[new-file publication requirements](#new-file-publication-requirements)
-for mount metadata, directory-descriptor operations and destination permissions.
-Snapshot preflight can pass and publication can still fail after HTTP has been sent.
+The cover is illustrative artwork; the [terminal banner](#multi-step-api-demonstration)
+shows the application.
 
 ## Quick Start
 
 Requires Git, Python 3.11.5 or later, pip and virtual-environment support.
-Installation and live demonstrations require internet access. On Linux:
+Cloning from GitHub and fetching dependencies require internet access. On Linux:
 
 ```bash
 git clone https://github.com/Jontelicious/apiweave.git
@@ -37,72 +32,98 @@ python -m pip install .
 apiweave --version
 ```
 
-Run the original multi-step API demonstration:
+The version command prints `APIWeave 1.18.0` for the stable release. Run the
+examples below from the checkout with the virtual environment active.
+
+### 1. Inspect a JSON file (offline)
 
 ```bash
-apiweave --inspect
+apiweave --read-json examples/document.json --json-path /data/0 --depth 1
 ```
 
-With the virtual environment active, `python apiweave.py --inspect` is an
-equivalent way to run the demonstration from the checkout.
+The report selects the first catalogue record and shows `Root: object (5 fields)`.
+It lists paths and types, such as `"/data/0/title": string`, without printing
+scalar values.
 
-## Multi-step API demonstration
+### 2. Make a direct request (loopback HTTP)
 
-![APIWeave terminal banner](docs/banner.png)
-
-This is the original Laboration 1 functionality, retained in the current
-application for instructors and other evaluators. It uses the public
-[PokéAPI](https://pokeapi.co/v2), not the school's original flag challenge.
-PokéAPI is an example of APIWeave's pagination, dependent requests, response
-validation, and caching.
-
-With the default limit of one, the demonstration has three stages:
-
-1. Retrieve the species list using `limit` and `offset` query parameters.
-2. Extract the selected species URL and retrieve its details.
-3. Extract the evolution-chain URL and retrieve the evolution family.
-
-Each subsequent operation uses data returned by the preceding response.
-To observe three fresh live requests rather than previously cached results,
-use a new temporary cache directory:
+From the checkout, start the bundled synthetic API in a separate terminal:
 
 ```bash
-XDG_CACHE_HOME="$(mktemp -d)" apiweave --inspect
+python3 examples/pagination_fixture.py
 ```
 
-Example successful output for the default species, abbreviated to omit the
-banner and individual response metadata lines:
-
-```text
-[1/3] Loading species list...
-[ OK ] Selected bulbasaur (HTTP)
-[2/3] Loading species details...
-[ OK ] Found evolution-chain URL for bulbasaur (HTTP)
-[3/3] Loading evolution chain...
-[ OK ] Parsed evolution tree (HTTP)
-
-RESULT | Evolution family for bulbasaur
-bulbasaur
-`-- ivysaur
-    `-- venusaur
-```
-
-The `--inspect` option also reports HTTP metadata for each live stage.
-Cached results are explicitly labelled. See
-[How the requests depend on each other](#how-the-requests-depend-on-each-other)
-for the data flow, validation and cache behaviour.
-
-Try different query parameters, inspect a single public demonstration
-endpoint, or list the available options:
+In the terminal with APIWeave installed, send one GET to the fixture:
 
 ```bash
-apiweave --limit 2 --offset 3 --inspect
-apiweave --url https://jsonplaceholder.typicode.com/posts/1
-apiweave --help
+apiweave --url http://127.0.0.1:8765/items
 ```
 
-The first command processes the fourth and fifth species in order. With no
-arguments, APIWeave processes only the first species.
+Expect HTTP `200 OK` and a JSON structure with `items` and `next_cursor`.
+Keep the fixture running for the profile example below.
+
+### 3. Select an OpenAPI operation and prepare a profile (offline)
+
+```bash
+apiweave --openapi examples/openapi-catalogue.json \
+  --openapi-method GET --openapi-path '/products/{id}'
+```
+
+The report matches one of two operations and shows a required integer `id`
+and an optional `language` query parameter. Before generating a profile, choose
+a publication destination.
+
+Publication requires an identifiable local Linux ext4, Btrfs, XFS or tmpfs
+mount. The default temporary directory may use an unsupported filesystem.
+Choose an existing parent you can read, write and search, owned by you or root.
+If group- or world-writable, it must have the sticky bit. Check its filesystem
+type and continue only if it meets the
+[publication requirements](#new-file-publication-requirements):
+
+```bash
+publication_parent=/dev/shm  # Example only; replace with a suitable absolute path.
+findmnt -no FSTYPE --target "$publication_parent"
+```
+
+Create a private temporary directory under the checked parent. This block
+removes the generated profile and temporary directory on exit.
+
+```bash
+(
+  set -eu
+  profile_dir=$(mktemp -d -- "$publication_parent/apiweave-profile.XXXXXXXX")
+  trap 'rm -f -- "$profile_dir/request-product.json"; rmdir -- "$profile_dir"' EXIT
+  apiweave --openapi examples/openapi-catalogue.json \
+    --openapi-method GET --openapi-path '/products/{id}' \
+    --base-url https://api.example.com/v1 --path-param id=42 \
+    --param language=en --generate-profile "$profile_dir/request-product.json"
+  cat "$profile_dir/request-product.json"
+)
+```
+
+Review the method (`GET`), destination (`https://api.example.com/v1/products/42`),
+and query pair (`language=en`). Generation writes a new local file and sends no
+requests. Do not execute this illustrative profile as written. The bundled
+loopback fixture does not serve `/products/{id}`.
+
+### 4. Review and run a reusable profile (loopback HTTP)
+
+Use the bundled profile for the running fixture:
+
+```bash
+cat examples/request-items.json
+apiweave --profile examples/request-items.json --json-path /items --max-items 1
+```
+
+The profile targets `GET http://127.0.0.1:8765/items`. This sends one request and
+shows the structure of the `items` array, with one of its two entries displayed.
+`--profile` executes the request; review the file first. The
+[cursor pagination example](#local-demonstration) reuses this same profile.
+Stop the fixture with Ctrl+C when finished.
+
+Next: see the [everyday command reference](#everyday-command-reference) or the
+[API-to-pagination walkthrough](#optional-uk-parliament-example). The original
+[PokéAPI coursework demonstration](#multi-step-api-demonstration) is available separately.
 
 ## Contents
 
@@ -120,6 +141,7 @@ arguments, APIWeave processes only the first species.
 - [Generate a request profile from OpenAPI](#generate-a-request-profile-from-openapi)
 - [Offline HTML inspection](#offline-html-inspection)
 - [Offline website metadata inspection](#offline-website-metadata-inspection)
+- [PokéAPI coursework demonstration](#multi-step-api-demonstration)
 - [Multi-step request dependencies](#how-the-requests-depend-on-each-other)
 - [Architecture and testing](#architecture)
 - [Assignment and status](#assignment-and-status)
@@ -240,184 +262,90 @@ XDG_CACHE_HOME is absolute, or `~/.cache/apiweave` otherwise.
 
 ## Usage
 
-The examples below use direct script invocation from the checkout. After
-installation, replace `python apiweave.py` with `apiweave`.
-
-To try the general-purpose HTTP client, use a local API already listening on the
-example port, or substitute an endpoint you are authorized to contact:
-
-```bash
-python apiweave.py --url 'http://127.0.0.1:8080/items' --param page=1
-python apiweave.py --url 'http://127.0.0.1:8080/items' --show-body
-python apiweave.py --url 'http://127.0.0.1:8080/items' --show-headers
-python apiweave.py --url 'http://127.0.0.1:8080/items' --headers-only
-python apiweave.py --url 'http://127.0.0.1:8080/items' --json-path /data/0 --depth 1
-python apiweave.py --profile examples/request-pikachu.json
-```
-
-By default, the client sends a GET and shows response metadata. For JSON
-responses, it also shows the structure. See [General-purpose HTTP
-requests](#general-purpose-http-requests) for methods, JSON bodies,
-authentication, and TLS settings. With no arguments, either invocation runs
-the network-active PokéAPI workflow.
-
-```bash
-python apiweave.py
-python apiweave.py --limit 2 --offset 3
-python apiweave.py --inspect
-python apiweave.py --export-json result.json
-python apiweave.py --request jsonplaceholder-post
-python apiweave.py --request postman-echo
-python apiweave.py --read-json examples/document.json --json-path /data/0
-python apiweave.py --openapi examples/openapi.json
-python apiweave.py --openapi examples/openapi.json --openapi-method GET
-python apiweave.py --openapi examples/openapi.json --openapi-path /species
-python apiweave.py --html examples/page.html
-python apiweave.py --metadata robots examples/robots.txt
-python apiweave.py --metadata security examples/security.txt
-python apiweave.py --metadata llms examples/llms.txt
-python apiweave.py --metadata sitemap examples/sitemap.xml
-python apiweave.py --metadata sitemap examples/sitemap-index.xml
-python apiweave.py --metadata headers examples/headers.txt
-python apiweave.py --version
-python apiweave.py --help
-```
-
-- `--limit N`: request and process up to `N` species from one page. Range: 1–20.
-  Defaults to `1`.
-- `--offset N`: start at this zero-based position in the species list. Defaults to
-  `0`. For example, `--offset 3` alone processes the fourth species.
-- `--inspect`: show response metadata for each PokéAPI stage.
-- `--export-json FILE`: save the result to a new JSON file after a successful
-  run. Requires `--limit 1` (the default). Higher limits with export exit `2`
-  before any network activity. The usual terminal result still appears.
-- `--request OPERATION`: send one fixed public demo GET or POST and show response metadata.
-- `--url URL`: send one request to an authorized API. See [General-purpose HTTP
-  requests](#general-purpose-http-requests) for its options.
-- `--profile FILE`: execute exactly one request from a local JSON request
-  profile. See [Request profiles](#request-profiles) for the schema and rules.
-- `--paginate FILE`: inspect successive JSON pages using a local
-  [pagination definition](#pagination) and a GET profile.
-- `--max-response-size N`: set the response body limit for `--url`, `--profile`,
-  each workflow step, or each pagination page. Range: 1–16 MiB, default 1 MiB.
-  Specify at most once.
-- `--param KEY=VALUE`: repeat to add query parameters with `--url`,
-  `--request postman-echo`, or OpenAPI profile generation (`--generate-profile`).
-- `--json VALUE`: send inline JSON with `--url`. `--request postman-echo-post`
-  requires one JSON object and does not accept `--param`.
-- `--save-response FILE`: save a response snapshot to a new file. Use once with
-  `--request`, or with a `--url` or headerless `--profile` GET request whose
-  response is nonempty JSON up to 64 KiB.
-- `--read-response FILE`: inspect a saved response snapshot offline.
-- `--compare-responses BEFORE AFTER`: compare two saved response snapshots offline.
-- `--compare-json BEFORE AFTER`: compare two local JSON documents offline.
-  Add `--json-path POINTER` to compare one selected subtree instead of the
-  whole document.
-- `--read-json FILE`: inspect one local JSON object, array or scalar offline.
-- `--json-path POINTER`: select a value with `--read-json`, `--read-response`,
-  `--compare-json`, `--url`, or `--profile`.
-  An explicitly supplied empty pointer (`--json-path ''`) selects the root.
-- `--depth N`: limit structural display nesting to `0–10`, default `2`.
-  Requires `--read-json`, `--read-response`, `--url`, `--profile`, `--workflow`,
-  or `--paginate`. The selected root is depth `0`. Affects structural rendering
-  only; cannot be combined with `--show-body`.
-- `--max-items N`: limit array entries shown per array, `1–1000`, default `10`.
-  Requires `--url`, `--profile`, `--read-json`, `--read-response`, `--workflow`,
-  or `--paginate`. Affects structural rendering only; cannot be combined
-  with `--show-body`. The selected mode determines whether JSON is required.
-- `--headers-only`: with `--url` or `--profile`, display only response
-  metadata and final-response headers. Suppresses body and JSON display;
-  cannot be combined with `--show-body`, `--show-headers`, `--json-path`,
-  `--depth`, or `--max-items`.
-- `--openapi FILE`: read a local OpenAPI 3.x JSON document for offline inspection
-  or profile generation. May be specified only once per invocation.
-- `--openapi-method METHOD`: select the method for inspection or generation.
-  For inspection, standard methods match in any case and custom
-  `additionalOperations` names match exactly. Inspection accepts an ASCII
-  letter followed by at most 31 ASCII letters, digits, or `!#$&^_.+-` characters.
-- `--openapi-path PATH`: select an exact documented path for inspection or
-  generation. The value must start with `/`.
-- `--generate-profile FILE`: create a new local request profile from one explicit
-  OpenAPI 3.0 or 3.1 JSON operation. Requires `--openapi`, `--openapi-method GET|HEAD`,
-  `--openapi-path`, and `--base-url`. Never overwrites or sends requests.
-- `--base-url URL`: supply the HTTP(S) origin and optional fixed base path for generation.
-- `--path-param NAME=VALUE`: supply a path parameter for generation (repeatable).
-  Use the existing repeatable `--param NAME=VALUE` for query parameters.
-- `--html FILE`: inspect one local HTML document offline.
-- `--select SELECTOR`: extract text from CSS matches in the HTML document.
-- `--attr ATTRIBUTE`: with `--select`, extract one named attribute instead of text.
-- `--tables`: extract table rows and cells. Use with `--html` instead of `--select`.
-- `--output FILE --format json|csv`: export HTML extraction to a new file.
-  Requires `--html` with `--select` or `--tables`.
-- `--metadata TYPE FILE`: inspect one local website metadata document. Use
-  `robots`, `security`, `llms`, `sitemap`, or `headers` as `TYPE`, without other options.
-- `-h`, `--help`: show the banner, grouped options, defaults, and examples
-  without network access.
-- `--version`: print `APIWeave 1.18.0` and exit `0` without network access,
-  banner output, cache creation, or file access. It cannot be combined with
-  other options.
-
-The no-argument PokéAPI workflow can send network requests. Explicit modes
-(`--url`, `--profile`, `--workflow`, `--paginate`, `--request`, `--openapi`, `--html`,
-`--metadata`, `--read-json`, `--read-response`, `--compare-responses`, and
-`--compare-json`) are mutually
-exclusive and do not accept `--limit`, `--offset`, `--export-json`, or `--inspect`.
-
-`--openapi-method` and `--openapi-path` require `--openapi` and are rejected in
-every other mode. In inspection, using both filters selects the operations
-that match both (AND). Filtered reports keep the document header, servers,
-security lines and component index, and start with `Operations: <matching> of <total> match the
-given filters.`; the counts are computed before the report and never depend on
-report truncation. When nothing matches, the report says
-`No matching operations.` and the command still exits `0`. Filtering happens
-before display escaping and truncation, so a path must equal the original
-documented string, including template placeholders such as `/pet/{petId}`; no
-patterns or wildcards are applied. A standard method name such as `QUERY` also
-matches a custom `additionalOperations` entry spelled `QUERY`, while custom
-names beyond the nine standard methods are case-sensitive. Filter values are
-never echoed in error messages. Invalid or repeated filter arguments, and a
-repeated `--openapi`, exit `2`
-before the document is read.
-
-The program uses a Balanced Catppuccin Mocha palette on true-colour terminals:
-Lavender for the banner frame, title, connectors, and pins, Blue for the ADDR
-heading and values, Mauve for the HEX heading and values, Green for the ASCII
-heading and values, and Subtext 1 for the banner subtitle. Set `NO_COLOR=1` to
-disable colour manually. Redirected streams are plain text. The banner and
-progress go to stderr during a run; the result goes to stdout. Exit status is `0`
-for success or help, `1` for request, workflow, export, or document errors, and
-`2` for invalid arguments.
-
-The export contains `species` (the selected species) and `evolution` (a tree
-whose nodes have `name` and `evolves_to` fields). It excludes raw API responses
-and terminal messages. Choose a new filename with no trailing slash and follow
-the [new-file publication requirements](#new-file-publication-requirements).
-Existing files are never overwritten. Exports use the normal permissions for
-new files in the destination (requested mode `0666`, limited by the umask
-or inherited POSIX ACL). If temporary file cleanup fails after the report is
-saved, APIWeave prints a warning and exits successfully.
-Without `--export-json`, APIWeave saves no report.
+Run these examples from the checkout. With dependencies installed, you can
+replace `apiweave` with `python apiweave.py`. Run `apiweave --help` for grouped
+options and defaults, or `apiweave --version` for the installed version.
+Both are offline. Use `--version` on its own.
 
 ### Everyday command reference
 
-Use `apiweave` instead of `python apiweave.py` after installation.
+**Offline — read local files; generation writes a new local file.**
 
-| Task | Command | Network |
+| Task | Example |
+| --- | --- |
+| [Inspect JSON with a pointer](#offline-json-inspection-and-navigation) | `apiweave --read-json examples/document.json --json-path /data/0 --depth 1` |
+| [Compare two JSON subtrees](#offline-json-comparison) | `apiweave --compare-json examples/document.json examples/document-after.json --json-path /data` |
+| [Read a snapshot](#offline-snapshot-analysis) | `apiweave --read-response examples/response-before.json --json-path /items/0` |
+| [Compare snapshots](#offline-snapshot-analysis) | `apiweave --compare-responses examples/response-before.json examples/response-after.json` |
+| [Select a documented operation](#offline-openapi-inspection) | `apiweave --openapi examples/openapi-catalogue.json --openapi-method GET --openapi-path '/products/{id}'` |
+| [Generate a profile from OpenAPI](#generate-a-request-profile-from-openapi) | See [Quick Start step 3](#3-select-an-openapi-operation-and-prepare-a-profile-offline) for `--generate-profile`. |
+| [Extract HTML tables](#structured-html-extraction) | `apiweave --html examples/page.html --tables` |
+| [Inspect website metadata](#offline-website-metadata-inspection) | `apiweave --metadata robots examples/robots.txt` |
+
+**HTTP — sends requests.** Start the [loopback fixture](#local-demonstration)
+for local examples. The two public workflow examples contact their named APIs.
+Review the workflow and all referenced profiles before running them.
+
+| Task | Example | Destination |
 | --- | --- | --- |
-| JSON structure | `python apiweave.py --read-json examples/document.json` | None |
-| Navigate JSON | `python apiweave.py --read-json examples/document.json --json-path /data/0 --depth 1` | None |
-| Saved response | `python apiweave.py --read-response examples/response-before.json` | None |
-| Compare responses | `python apiweave.py --compare-responses examples/response-before.json examples/response-after.json` | None |
-| Compare JSON | `python apiweave.py --compare-json examples/document.json examples/document-after.json` | None |
-| Compare JSON subtree | `python apiweave.py --compare-json examples/document.json examples/document-after.json --json-path /data` | None |
-| API documentation | `python apiweave.py --openapi examples/openapi.json` | None |
-| HTML tables | `python apiweave.py --html examples/page.html --tables` | None |
-| Website metadata | `python apiweave.py --metadata robots examples/robots.txt` | None |
-| Help or version | `python apiweave.py --help` / `python apiweave.py --version` | None |
-| Authorized HTTP endpoint | `apiweave --url 'http://127.0.0.1:8080/items'` | Active |
-| Request profile | `python apiweave.py --profile examples/request-pikachu.json` | Active |
-| Fixed demo GET | `python apiweave.py --request jsonplaceholder-post` | Active |
-| PokéAPI chain | `python apiweave.py --limit 1` | Active, unless cached |
+| [Send a direct GET with query parameters](#general-purpose-http-requests) | `apiweave --url http://127.0.0.1:8765/offset-items --param skip=0 --param take=2` | Loopback |
+| [Show final headers and body values](#general-purpose-http-requests) | `apiweave --url http://127.0.0.1:8765/items --show-headers --show-body` | Loopback |
+| [Show headers without body output](#general-purpose-http-requests) | `apiweave --url http://127.0.0.1:8765/items --headers-only` | Loopback |
+| [Show the value at a JSON Pointer](#general-purpose-http-requests) | `apiweave --url http://127.0.0.1:8765/items --json-path /items/0 --show-body` | Loopback |
+| [Run one reusable request](#request-profiles) | `apiweave --profile examples/request-items.json` | Loopback |
+| [Run fixed steps in order](#sequential-workflows) | `apiweave --workflow examples/workflow-pokemon.json` | Public PokéAPI |
+| [Bind an earlier JSON value to a later query](#dependent-requests-v2) | `apiweave --workflow examples/workflow-user-posts.json --max-items 3` | Public JSONPlaceholder |
+| [Continue with a cursor](#cursor-pagination) | `apiweave --paginate examples/pagination-items.json --depth 1 --max-items 1` | Loopback |
+| [Advance by offset and limit](#offset-pagination) | `apiweave --paginate examples/pagination-offset-items.json --depth 1 --max-items 1` | Loopback |
+| [Save a JSON response snapshot](#general-purpose-response-snapshots) | `apiweave --profile examples/request-items.json --save-response items-before.json` | Loopback |
+
+See also [fixed demo requests](#manual-demo-requests). Running APIWeave with
+no arguments starts the original [PokéAPI demo](#multi-step-api-demonstration),
+which can send HTTP requests on cache misses.
+
+### Choose the right output controls
+
+- **Structural inspection** shows JSON paths, types, and container sizes.
+  Add `--json-path` with an [RFC 6901 JSON Pointer](#json-pointer-rules) to
+  `--url`, `--profile`, `--read-json`, or `--read-response` to select a subtree.
+  Combine it with `--depth` and `--max-items` to limit display, independent
+  of validation and ingestion. `--compare-json` also accepts a pointer, but
+  neither comparison mode accepts display limits.
+- **Values and headers** are opt-in for general-purpose requests. With `--url`
+  or `--profile`, use `--show-body` for the body or a JSON value selected by
+  `--json-path`. Add `--show-headers` if you want both. `--show-body` cannot
+  use `--depth` or `--max-items`. Use `--headers-only` by itself among output
+  controls; it still reads the response within normal limits. Offline JSON
+  and snapshot inspection have no `--show-body` option.
+- **Reusable definitions** keep request fields in their profiles. Do not mix
+  `--url` or request overrides with `--profile`. Workflows and pagination
+  accept `--depth` and `--max-items`, but no pointer selection for display,
+  header or body output, or snapshot saving. Choose one mode per command.
+
+### Authorization and data handling
+
+- Send HTTP only to authorized destinations. Workflows stay on one origin;
+  pagination keeps a fixed endpoint. Response-derived values can populate
+  configured query parameters, not choose a destination. Request and response
+  limits still apply. A pagination run can stop at its page limit before the
+  collection ends; a mutable collection may yield inconsistent observations.
+- For `--url` and `--profile`, explicit `--header-env NAME=ENV_VAR` reads the
+  named environment variable for HTTPS. Keep secrets out of profile files
+  and ordinary CLI arguments. Body output and unrecognized header values can
+  expose sensitive data. Field names and metadata can also be sensitive.
+- `--save-response` deliberately persists response values. With `--url` or
+  `--profile`, [saving a snapshot](#general-purpose-response-snapshots) requires
+  an eligible GET without custom headers, including credential headers. It
+  rejects pointer selection and headers-only output. A snapshot is processed JSON,
+  not a raw HTTP capture. Use a new filename on a
+  [supported filesystem](#new-file-publication-requirements); publication can
+  still fail after HTTP has been sent.
+
+APIWeave reports observations; it does not automatically identify vulnerabilities.
+The banner and progress go to stderr, while reports go to stdout. The terminal
+palette is Balanced Catppuccin Mocha. Use `NO_COLOR=1` to disable colour;
+redirected streams are plain text. Exit status is `0` for success or help,
+`1` for runtime errors, and `2` for invalid arguments.
 
 ## Offline examples
 
@@ -431,7 +359,7 @@ python apiweave.py --read-json examples/document.json --json-path /data/0 --dept
 python apiweave.py --openapi examples/openapi.json
 python apiweave.py --openapi examples/openapi.json --openapi-method GET
 python apiweave.py --openapi examples/openapi.json --openapi-path /species
-python apiweave.py --openapi examples/openapi.json --openapi-method GET --openapi-path /species/{name}
+python apiweave.py --openapi examples/openapi.json --openapi-method GET --openapi-path '/species/{name}'
 python apiweave.py --openapi examples/openapi.json --openapi-path /legacy
 python apiweave.py --read-response examples/response-before.json
 python apiweave.py --compare-responses examples/response-before.json examples/response-after.json
@@ -455,6 +383,55 @@ arrays, scalar types, empty containers and keys that demonstrate pointer escapin
 `examples/request-pikachu.json` is a non-sensitive `apiweave-request-v1`
 request profile for `--profile`; executing it contacts the public PokéAPI
 Pokémon resource.
+
+## Multi-step API demonstration
+
+![APIWeave terminal banner](docs/banner.png)
+
+This original Laboration 1 proof of concept is retained for instructors and
+other evaluators. It uses the public [PokéAPI](https://pokeapi.co/v2), not the
+school's original flag challenge. It demonstrates single-page pagination,
+dependent requests, response validation, and caching.
+
+With the default limit of one, the demonstration has three stages:
+
+1. Retrieve the species list using `limit` and `offset` query parameters.
+2. Extract the selected species URL and retrieve its details.
+3. Extract the evolution-chain URL and retrieve the evolution family.
+
+Each subsequent operation uses data returned by the preceding response.
+To observe three fresh live requests rather than previously cached results,
+use a new temporary cache directory:
+
+```bash
+XDG_CACHE_HOME="$(mktemp -d)" apiweave --inspect
+```
+
+With the virtual environment active, `python apiweave.py --inspect` is an
+equivalent way to run the demonstration from the checkout. The `--inspect`
+option reports HTTP metadata for each live stage and explicitly labels cached
+results. See [How the requests depend on each other](#how-the-requests-depend-on-each-other)
+for the data flow, validation and cache behaviour.
+
+```bash
+apiweave --limit 2 --offset 3 --inspect
+apiweave --export-json result.json
+```
+
+`--limit N` processes up to `N` species from one page (1–20, default `1`).
+`--offset N` starts at a zero-based position (default `0`). The first command
+processes the fourth and fifth species in order. With no arguments, APIWeave
+processes only the first species.
+
+`--export-json FILE` requires `--limit 1`; higher limits exit `2` before
+network activity. The terminal result still appears. The export contains
+`species` and an `evolution` tree with `name` and `evolves_to` fields. It excludes
+raw API responses and terminal messages. Choose a new filename with no trailing
+slash and follow the [new-file publication requirements](#new-file-publication-requirements).
+The export never overwrites an existing file. It requests mode `0666`, limited
+by the umask or inherited POSIX ACL. A cleanup failure after a successful save
+produces a warning and still exits successfully. Without `--export-json`,
+APIWeave saves no report.
 
 ### PokéAPI example output
 
@@ -1153,10 +1130,10 @@ body or header display, snapshots, and exports.
 
 ### Local demonstration
 
-Use a checkout or source distribution that includes both examples. Install
-APIWeave in a virtual environment as in [Quick Start](#quick-start). If you
-already installed the matching wheel, use its `apiweave` command with the
-example files.
+Use the repository checkout as your working directory, or the root of a source
+distribution that includes both examples. Install APIWeave in a virtual
+environment as in [Quick Start](#quick-start). If you already installed the
+matching wheel, use the environment that provides its `apiweave` command.
 
 From that source directory, start the synthetic API in one terminal:
 
@@ -1164,9 +1141,12 @@ From that source directory, start the synthetic API in one terminal:
 python examples/pagination_fixture.py
 ```
 
-In another terminal, run:
+Leave the fixture running in the first terminal. In a second terminal, change
+to the same checkout or source directory. Activate the virtual environment
+created during installation (shown here as `.venv`), then run:
 
 ```bash
+source .venv/bin/activate
 apiweave --paginate examples/pagination-items.json --depth 1 --max-items 1
 apiweave --paginate examples/pagination-offset-items.json --depth 1 --max-items 1
 ```
@@ -1179,26 +1159,54 @@ fixture with Ctrl+C.
 
 ### Optional UK Parliament example
 
-The [UK Parliament Members API specification](https://members-api.parliament.uk/swagger/v1/swagger.json)
-documents `GET /api/Location/Constituency/Search`, the `skip` and `take` query
-parameters, and a maximum `take` of 20. To try that operation, save this
-profile as `request-parliament-constituencies.json`:
+This example shows how an operation moves from API documentation to a
+reusable request and then to pagination. The HTTP commands contact the public
+UK Parliament Members API. Use the [loopback demonstration](#local-demonstration)
+to practice without contacting it.
 
-```json
-{
-  "schema": "apiweave-request-v1",
-  "request": {
-    "method": "GET",
-    "url": "https://members-api.parliament.uk/api/Location/Constituency/Search",
-    "params": [["searchText", "London"]]
-  }
-}
-```
+1. **Understand and select the operation (offline).** With a local copy of the
+   [UK Parliament Members API specification](https://members-api.parliament.uk/swagger/v1/swagger.json),
+   use `--openapi` with `--openapi-method GET` and
+   `--openapi-path /api/Location/Constituency/Search`. Review `searchText`,
+   `skip`, and `take` (documented maximum: `20`).
+2. **Prepare the profile (offline).** Save the definition below as
+   `request-parliament-constituencies.json`. Alternatively, use the same
+   operation selection with [profile generation](#generate-a-request-profile-from-openapi),
+   `--base-url https://members-api.parliament.uk`, and `--param searchText=London`.
+   Leave `skip` and `take` out of the profile so the pagination definition can set them.
 
-Copy the offset definition above beside the profile and change `profile` to
-`request-parliament-constituencies.json`. Keep `skip` and `take` as the pagination
-parameters and `/items` and `/totalResults` as the response pointers. Run
-`apiweave --paginate FILE` with the copied definition.
+   ```json
+   {
+     "schema": "apiweave-request-v1",
+     "request": {
+       "method": "GET",
+       "url": "https://members-api.parliament.uk/api/Location/Constituency/Search",
+       "params": [["searchText", "London"]]
+     }
+   }
+   ```
+
+3. **Review and execute one request (public HTTPS).** Read the profile and
+   confirm the method, host, path, and `searchText=London`. This illustrative
+   command executes it and limits the structural display to the `items` subtree:
+
+   ```bash
+   apiweave --profile request-parliament-constituencies.json --json-path /items --max-items 2
+   ```
+
+4. **Reuse the profile for pagination (public HTTPS).** Copy the offset
+   definition above beside the profile, set its `profile` field to
+   `request-parliament-constituencies.json`, and run `apiweave --paginate FILE`
+   with that definition. Keep `skip`, `take`, `/items`, and `/totalResults`.
+   Check whether the summary says `end of collection` or `page limit reached`.
+5. **Compare saved observations (offline after capture).** Pagination does not
+   save snapshots. For an eligible single GET, use `--save-response` instead
+   of pointer selection, then compare two captures with `--compare-responses`.
+   See the [loopback snapshot example](#general-purpose-response-snapshots) for
+   the complete sequence. Confirm both captures came from the intended target;
+   general-purpose snapshots do not record the destination.
+
+#### Previously verified Parliament results
 
 On December 27, 2026, the AW1810 practical evaluation installed the verified
 v1.18.0 wheel with `pipx` on Fedora using Python 3.15.3. It successfully generated
@@ -1335,16 +1343,40 @@ snapshot already saved still counts as a success.
 
 ### General-purpose response snapshots
 
-Capture, inspect and compare a live JSON response from an endpoint you are
-authorized to contact:
+With the [loopback fixture](#local-demonstration) running, capture two separate
+observations of the same endpoint. The two `--profile` commands send HTTP;
+the read and comparison use only the saved files.
+
+Publication requires an identifiable local Linux ext4, Btrfs, XFS or tmpfs
+mount. The default temporary directory may use an unsupported filesystem.
+Choose an existing parent you can read, write and search, owned by you or root.
+If group- or world-writable, it must have the sticky bit. Check its filesystem
+type and continue only if it meets the
+[publication requirements](#new-file-publication-requirements):
 
 ```bash
-apiweave --url https://jsonplaceholder.typicode.com/posts/1 --save-response before.json
-
-apiweave --read-response before.json
-
-apiweave --compare-responses before.json after.json
+publication_parent=/dev/shm  # Example only; replace with a suitable absolute path.
+findmnt -no FSTYPE --target "$publication_parent"
 ```
+
+Create a private temporary directory under the checked parent. This block
+removes both snapshots and the temporary directory on exit.
+
+```bash
+(
+  set -eu
+  snapshot_dir=$(mktemp -d -- "$publication_parent/apiweave-snapshots.XXXXXXXX")
+  trap 'rm -f -- "$snapshot_dir/before.json" "$snapshot_dir/after.json"; rmdir -- "$snapshot_dir"' EXIT
+  apiweave --profile examples/request-items.json --save-response "$snapshot_dir/before.json"
+  apiweave --profile examples/request-items.json --save-response "$snapshot_dir/after.json"
+  apiweave --read-response "$snapshot_dir/before.json"
+  apiweave --compare-responses "$snapshot_dir/before.json" "$snapshot_dir/after.json"
+)
+```
+
+The fixture serves the same JSON both times. Timing metadata may differ.
+For a comparison with known response changes, use the bundled pair in
+[Everyday command reference](#everyday-command-reference).
 
 Saving is opt-in and prints a warning first: the complete response JSON,
 including its values, is persisted and may contain sensitive information.
@@ -1639,8 +1671,13 @@ python apiweave.py --openapi petstore.json --openapi-path /pet/findByStatus
 python apiweave.py --openapi petstore.json --openapi-method GET --openapi-path /pet/findByStatus
 ```
 
-The bundled `examples/openapi.json` works with the same commands (see
-[Offline examples](#offline-examples)).
+For the bundled `examples/openapi.json`, use `/species` in place of
+`/pet/findByStatus` in either path filter. The fixture documents `GET /species`
+and does not contain the Petstore operation (see [Offline examples](#offline-examples)).
+
+```bash
+python apiweave.py --openapi examples/openapi.json --openapi-method GET --openapi-path /species
+```
 
 `--openapi FILE` accepts OpenAPI 3.x JSON documents up to 10 MiB.
 
@@ -1654,12 +1691,22 @@ covers all inline operations under `paths`. Characters the terminal cannot
 encode are escaped.
 
 With `--openapi-method` or `--openapi-path`, only matching operations appear.
-A path is shown only when at least one of its operations matches, and then
-with its servers, reference label and shared parameters. Reference-only and
+Both filters can be used together; an operation must match both. The path must
+match exactly as documented, including any `{placeholder}`. No wildcards are
+applied. Standard method names match in any case; custom `additionalOperations`
+names outside the standard set match exactly. Method names must start with an
+ASCII letter, followed by at most 31 ASCII letters, digits, or `!#$&^_.+-`
+characters. Specify the file and each filter at most once.
+
+A path with at least one matching operation appears with its servers,
+reference label and shared parameters. Reference-only and
 metadata-only path items match no operations and are skipped whenever a filter
-is active; unfiltered reports still list them. The matching and
-total operation counts appear before any truncation. See the filter rules in
-the usage section above.
+is active; unfiltered reports still list them. Filtered reports retain the
+document header, servers, security lines, and component index. The matching
+and total operation counts are calculated before display truncation.
+`No matching operations.` is a successful inspection (exit `0`). Invalid or
+repeated filter arguments exit `2` before the file is read and do not echo
+filter values.
 
 OpenAPI 3.0 documents must include a `paths` object. References appear as labels:
 APIWeave does not expand local or external references, validate full schemas,
@@ -1708,18 +1755,15 @@ python apiweave.py --openapi examples/openapi-catalogue.json \
 cat request-product.json
 ```
 
-Generated profiles are executable request definitions. Inspect the URL and
-parameter values before running a separate `--profile` command. The example
-uses an illustrative host. Use a base URL you are authorized to contact for
-execution, such as a local test fixture serving the selected path.
-
-```bash
-python apiweave.py --profile request-product.json
-```
+Do not execute the generated `request-product.json` as written:
+`api.example.com` is an illustrative destination. To practice execution
+separately, use the [runnable loopback profile](#4-review-and-run-a-reusable-profile-loopback-http)
+with the bundled fixture.
 
 Generation is offline: no DNS lookups, HTTP requests, or reference resolution.
-It reads one local OpenAPI 3.0 or 3.1 UTF-8 JSON file up to 10 MiB. Duplicate
-JSON keys and ambiguous operations are rejected. The supplied HTTP(S) base URL
+It requires one exact `GET` or `HEAD` operation and reads one local OpenAPI 3.0
+or 3.1 UTF-8 JSON file up to 10 MiB. Duplicate JSON keys and ambiguous
+operations are rejected. The supplied HTTP(S) base URL
 may include a fixed base path, but no credentials, query, fragment, or server
 variables. Documented servers are ignored. The selected path is appended to
 that base; repeated slashes, dot segments, matrix parameters, and escapes of
@@ -1729,7 +1773,8 @@ concrete documented path, regardless of the methods that path declares.
 Unreserved percent escapes compare equal to their literal characters.
 This comparison does not rewrite the generated request path.
 
-Supply every required path and query parameter explicitly. Operation-level
+Supply every required path and query parameter explicitly. Repeat `--path-param`
+for path values and `--param` for query values as needed. Operation-level
 parameters override path-level parameters with the same name and location.
 Optional parameters may be omitted; examples and defaults are never used.
 The subset supports inline string, integer (ASCII digits with optional sign),
@@ -1757,10 +1802,11 @@ screening do not guarantee that the profile contains no sensitive information.
 
 ### New-file publication requirements
 
-Generated profiles, response snapshots, HTML exports and PokéAPI JSON exports
-require an existing destination directory and a new filename. The directory
-must be readable, writable and searchable by the current user, and owned by
-that user or root. A group- or world-writable directory must have the sticky bit.
+Since v1.17.0, generated profiles, response snapshots, HTML exports and PokéAPI
+JSON exports require a supported Linux filesystem. Choose an existing destination
+directory and a new filename. The directory must be readable, writable and
+searchable by the current user, and owned by that user or root. A group- or
+world-writable directory must have the sticky bit.
 Publication requires Linux directory-descriptor operations and an identifiable
 local ext4, Btrfs, XFS or tmpfs mount. APIWeave reads mount IDs from the held
 directory descriptors via `/proc/self/fdinfo` and checks `/proc/self/mountinfo`.
@@ -1916,9 +1962,18 @@ control exclusion and the selector depth limit.
 
 ## Offline website metadata inspection
 
-The six metadata commands in [Usage](#usage) read synthetic example files from the
-repository. For example, `python apiweave.py --metadata sitemap examples/sitemap-index.xml`
-prints:
+Run `--metadata TYPE FILE` on its own. These commands read synthetic local files:
+
+```bash
+apiweave --metadata robots examples/robots.txt
+apiweave --metadata security examples/security.txt
+apiweave --metadata llms examples/llms.txt
+apiweave --metadata sitemap examples/sitemap.xml
+apiweave --metadata sitemap examples/sitemap-index.xml
+apiweave --metadata headers examples/headers.txt
+```
+
+The sitemap index example prints:
 
 ```text
 OFFLINE WEBSITE METADATA INSPECTION
